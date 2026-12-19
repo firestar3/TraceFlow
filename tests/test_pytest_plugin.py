@@ -33,7 +33,8 @@ class PytestPluginTests(unittest.TestCase):
                    PYTEST_PLUGINS="", PYTHONIOENCODING="utf-8",
                    PYTHONPATH=str(Path(traceflow.__file__).resolve().parents[1]))
         result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-p", "traceflow.pytest_plugin", "-q", *args],
+            [sys.executable, "-m", "pytest", "-p", "traceflow.pytest_plugin",
+             "--rootdir=.", "-q", *args],
             cwd=str(self.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             encoding="utf-8", timeout=30,
         )
