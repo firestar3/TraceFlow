@@ -14,6 +14,34 @@ def records(stream):
 
 
 class WatchTests(unittest.TestCase):
+    def test_decorator_and_block_keep_distinct_text_and_json_formats(self):
+        for as_json in (False, True):
+            options = dict(track_time=False, export_json=as_json)
+
+            @watch(assert_return=lambda result: result > 0, track_return=False, **options)
+            def count(n=0):
+                return n
+
+            with redirect_stdout(io.StringIO()) as output:
+                with watch_block(42, **options):
+                    self.assertEqual(count(), 0)
+
+            if as_json:
+                call, block = records(output)
+                for row in (call, block):
+                    self.assertIsInstance(row.pop("timestamp"), str)
+                    self.assertIsInstance(row.pop("thread_id"), int)
+                self.assertEqual(call, {
+                    "name": "count", "args": {"n": "0"}, "depth": 1,
+                    "return": "<hidden>", "assert_return_failed": True,
+                })
+                self.assertEqual(block, {"name": 42, "args": {}, "depth": 0})
+            else:
+                self.assertEqual(output.getvalue().splitlines(), [
+                    "42", "├── count(n=0)", "│   │   · [WARNING] assert_return failed",
+                    "│   └── return <hidden>", "└── done",
+                ])
+
     def test_masking_does_not_touch_original_kwargs(self):
         @watch(export_json=True, mask_args=["password", "token"], track_return=False)
         def login(password, **options):

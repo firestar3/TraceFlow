@@ -1,5 +1,24 @@
 # TraceFlow releases
 
+## 1.9.1 · December 19, 2026
+
+This patch fixes three tracing problems in decorators and named blocks.
+
+- **File exports** now issue a `RuntimeWarning` when a write fails. TraceFlow retries later writes, avoids repeated warnings during an outage, and preserves the wrapped function’s return value or exception.
+- **Reusable blocks** keep separate state for each entry. Nesting the same `watch_block` or sharing it across tasks and threads no longer corrupts indentation or print capture.
+- **Memory tracking** stops after the last overlapping measurement if TraceFlow started it. A `tracemalloc` session started by the application stays active.
+
+The decorator and block implementations now share output, formatting and cleanup.
+Existing public signatures, CLI options and trace formats are unchanged.
+
+```bash
+python -m pip install --upgrade traceflow-py==1.9.1
+python -m traceflow --version
+```
+
+[Decorator guide](https://github.com/firestar3/TraceFlow/blob/v1.9.1/docs/decorators.md) ·
+[Changes since 1.9.0](https://github.com/firestar3/TraceFlow/compare/v1.9.0...v1.9.1)
+
 ## 1.9.0 · December 19, 2026
 
 Trace an existing Python script without adding decorators. Find slow functions in

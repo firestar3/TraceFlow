@@ -15,9 +15,7 @@ python -m pip install --upgrade traceflow-py
 python -m traceflow --demo --html checkout.html
 ```
 
-The CLI requires **1.9.0 or later**. If your package index still lists 1.8.4, install the
-[release wheel](https://github.com/firestar3/TraceFlow/releases/tag/v1.9.0) or run
-`python -m pip install .` from the 1.9.0 checkout.
+The CLI requires **1.9.0 or later**. Run `python -m traceflow --version` to check your install.
 
 Open `checkout.html` in your browser. Search for `KeyError` to find a cache miss.
 Clear the search and select **Hotspots** to see how much time the fallback lookup took.
@@ -114,10 +112,10 @@ exception messages or copies of values in other local variables.
 | `track_time` | `bool` | `True` | Append `[0.0042s]` execution time to each return line |
 | `truncate_len` | `int` | `50` | Max characters for argument/return repr. `0` or `None` to disable |
 | `max_depth` | `int` | `None` | Stop tracing beyond this call depth. `None` for unlimited |
-| `export_path` | `str` | `None` | Write trace to a file instead of stdout |
+| `export_path` | `str` or `Path` | `None` | Append UTF-8 text to a file. Write failures issue a `RuntimeWarning`. |
 | `track_vars` | `bool` or `list` | `False` | Watch changes to locals or a list of names in text mode |
 | `capture_prints` | `bool` | `False` | Add printed lines to the tree or the JSON `prints` array |
-| `track_memory` | `bool` | `False` | Track memory allocation delta and append to return line |
+| `track_memory` | `bool` | `False` | Measure the process-wide change in traced memory. Preserve tracing started by the application. |
 | `logger` | `logging.Logger` | `None` | A standard Python logger to emit trace lines to |
 | `log_level` | `int` | `logging.DEBUG` | The logging level to use if `logger` is provided |
 | `mask_args` | `list` | `None` | Hide named parameters and matching keys in `**kwargs` |

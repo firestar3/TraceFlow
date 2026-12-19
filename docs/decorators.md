@@ -177,7 +177,11 @@ fibonacci(3)
 # -> Trace written to trace_output.txt
 ```
 
-Use a writable directory. Each run appends to the file.
+Create the parent directory first. If a write fails, the decorator or block
+issues a `RuntimeWarning` with the destination and error type. It keeps trying
+on later writes and suppresses repeated warnings until a write succeeds.
+TraceFlow keeps trace data out of the warning and does not redirect it to
+stdout. A configured logger takes precedence over `export_path`.
 
 ---
 
@@ -348,7 +352,11 @@ INFO:my_app:└── return True [0.0000s]
 
 ## 11. Memory Profiling
 
-`track_memory=True` measures the change in memory tracked by `tracemalloc` across the process. Other threads can affect the result. If tracing was off, this option starts it and leaves it running.
+`track_memory=True` measures the change in memory tracked by `tracemalloc`
+across the process. Other threads and tasks can affect the result.
+If TraceFlow starts tracing, it stops when the last overlapping measurement
+ends, including on exceptions or cancellation. If your application already
+started tracing, TraceFlow leaves that session and its settings intact.
 
 ```python
 from traceflow import watch
@@ -471,6 +479,8 @@ process_positive_only(val=-5)
 ## 16. Context Manager (`watch_block`)
 
 Use `watch_block` to group related operations in the tree. Blocks support nesting, timing, `capture_prints`, and `track_memory`.
+You can reuse the same block in nested `with` statements, separate threads
+or concurrent tasks. Each entry keeps its own depth, timing and print capture.
 
 ```python
 from traceflow import watch_block

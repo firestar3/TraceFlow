@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "traceflow-py"
-version = "1.9.0"
+version = "1.9.1"
 description = "Trace Python scripts without code changes. Explore call trees, timing and exceptions in your terminal or an offline HTML report."
 readme = "README.md"
 license = { text = "MIT License" }
