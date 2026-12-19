@@ -1,3 +1,5 @@
 include CHANGELOG.md
 include docs/decorators.md
+include docs/ci.md
+include examples/orders.py
 recursive-include tests *.py

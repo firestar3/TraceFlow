@@ -1,15 +1,13 @@
 """Run a script as __main__ and describe its Python calls on stderr."""
 
 import argparse
-import json
 import runpy
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 from . import __version__
 from ._collector import Recorder
-from ._report import render_html
+from ._report import render_html, render_json
 
 
 def _positive(value):
@@ -23,7 +21,8 @@ def _parse(argv):
     parser = argparse.ArgumentParser(
         prog="traceflow", allow_abbrev=False,
         description="Trace a Python script without adding decorators. Try traceflow --demo.",
-        epilog="Put TraceFlow options before the script. The script runs with your permissions.",
+        epilog="Put TraceFlow options before the script. The script runs with your permissions. "
+               "Compare two JSON reports with traceflow diff BEFORE AFTER. See traceflow diff --help.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--demo", action="store_true", help="trace the built-in checkout example")
@@ -109,7 +108,7 @@ def _summary(calls):
         _say(f"{elapsed:12.3f} {count:8}  {name}  ({filename}:{line})")
 
 
-def _output(opts, script, recording):
+def _output(opts, script, recording, incomplete):
     calls = recording.calls
     if not calls:
         _say("TraceFlow: no matching function calls. Try --root DIR to include other files.")
@@ -127,31 +126,37 @@ def _output(opts, script, recording):
         if kind == "html":
             text = render_html(title, calls, recording.truncated)
         else:
-            text = json.dumps({
-                "title": title, "truncated": recording.truncated,
-                "calls": [asdict(call) for call in calls],
-            }, indent=2)
+            text = render_json(title, calls, recording.truncated, incomplete=incomplete)
         with dest.open("w" if opts.force else "x", encoding="utf-8") as f:
             f.write(text)
         _say(f"TraceFlow: wrote {dest}")
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["diff"]:
+        from ._diff_cli import main as diff
+        return diff(argv[1:])
     opts, script = _parse(argv)
     recording = Recorder(script, opts.root, opts.max_depth, opts.max_calls)
     old_argv, old_path = sys.argv, sys.path
     sys.argv = [opts.script] + opts.args
     sys.path = [str(script.parent)] + old_path[1:]
     status = 0
+    incomplete = True
     try:
         with recording:
             runpy.run_path(opts.script, run_name="__main__")
+        incomplete = False
+    except SystemExit as exc:
+        incomplete = exc.code is not None and exc.code != 0
+        raise
     finally:
         sys.argv, sys.path = old_argv, old_path
         # Keep partial reports on failure, without replacing a script's
         # original exception or SystemExit with a file-writing error.
         try:
-            _output(opts, script, recording)
+            _output(opts, script, recording, incomplete)
         except OSError as exc:
             _say(f"TraceFlow: could not write report: {exc}")
             status = 1

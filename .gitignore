@@ -42,5 +42,7 @@ venv.bak/
 *.swo
 
 # TraceFlow Exports
+.traceflow/
+.pytest_cache/
 trace_output.txt
 *.log

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "traceflow-py"
-version = "1.9.1"
-description = "Trace Python scripts without code changes. Explore call trees, timing and exceptions in your terminal or an offline HTML report."
+version = "1.10.0"
+description = "Trace Python scripts, compare call counts and timings in CI, and inspect failing pytest tests with offline HTML reports."
 readme = "README.md"
 license = { text = "MIT License" }
 requires-python = ">=3.7"
@@ -24,6 +24,8 @@ keywords = [
     "cli",
     "profiler",
     "html-report",
+    "pytest",
+    "performance-regression",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -42,6 +44,12 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Operating System :: OS Independent",
 ]
+
+[project.optional-dependencies]
+pytest = ["pytest>=7"]
+
+[project.entry-points.pytest11]
+traceflow = "traceflow.pytest_plugin"
 
 [project.scripts]
 traceflow = "traceflow.cli:main"

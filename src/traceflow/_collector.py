@@ -8,6 +8,9 @@ from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
 from typing import Optional
+from zipimport import zipimporter
+
+_STDLIB_ARCHIVE = getattr(dis.__spec__.loader, "archive", None)
 
 
 @dataclass
@@ -80,7 +83,16 @@ class Recorder:
         depth = len(self._stack)
         if self._max_depth is not None and depth >= self._max_depth:
             return None
-        filename = self._source(code.co_filename)
+        origin = code.co_filename
+        # Embedded Python can give zipped stdlib functions bare names like "os.py".
+        loader = frame.f_globals.get("__loader__")
+        if isinstance(loader, zipimporter):
+            if loader.archive == _STDLIB_ARCHIVE:
+                return None
+            origin = frame.f_globals.get("__file__")
+            if not isinstance(origin, str):
+                return None
+        filename = self._source(origin)
         if filename is None:
             return None
         if len(self.calls) >= self._max_calls:

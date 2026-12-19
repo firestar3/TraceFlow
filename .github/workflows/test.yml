@@ -19,8 +19,21 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install .
+      - run: python -m pip install ".[pytest]"
       - run: python -m unittest discover -s tests -v
+      - name: Verify pytest plugin discovery and saved reports
+        run: |
+          python -m pytest -q tests/test_diff.py --traceflow=all --traceflow-dir reports
+          test -s "$(find reports -name '*.json' -print -quit)"
+          test -s "$(find reports -name '*.html' -print -quit)"
+      - name: Check for repeated price lookups
+        run: |
+          traceflow --json before.json examples/orders.py
+          traceflow --json after.json examples/orders.py --uncached
+          traceflow diff before.json after.json --markdown >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          traceflow diff before.json after.json --fail-on-extra-calls 0 || status=$?
+          test "$status" = 1
       - run: traceflow --demo --html checkout.html --summary
 
   release:
@@ -36,7 +49,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: python -m pip install build twine
+      - run: python -m pip install build twine pytest
       - run: python -m build
       - run: python -m twine check --strict dist/*
       - run: python -m pip install --no-deps dist/*.whl

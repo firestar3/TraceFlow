@@ -4,9 +4,10 @@
 [![Downloads](https://api.pepy.tech/badge/traceflow-py)](https://pepy.tech/projects/traceflow-py)
 [![Tests](https://github.com/firestar3/TraceFlow/actions/workflows/test.yml/badge.svg)](https://github.com/firestar3/TraceFlow/actions/workflows/test.yml)
 
-**Find the slow call in a Python script without editing it.** TraceFlow prints a call tree,
-ranks functions by time spent in each one, and saves interactive HTML reports that work offline.
-It uses only the Python standard library.
+**Find out which Python call got slower or ran more often.** TraceFlow records a script
+without code changes, compares two runs and saves interactive HTML reports that work offline.
+You can also capture the call tree of a failing pytest test on its first run.
+The CLI and decorators use only the Python standard library.
 
 ## Try the demo
 
@@ -15,7 +16,8 @@ python -m pip install --upgrade traceflow-py
 python -m traceflow --demo --html checkout.html
 ```
 
-The CLI requires **1.9.0 or later**. Run `python -m traceflow --version` to check your install.
+Trace comparisons and pytest reports require **1.10.0 or later**.
+Run `python -m traceflow --version` to check your install.
 
 Open `checkout.html` in your browser. Search for `KeyError` to find a cache miss.
 Clear the search and select **Hotspots** to see how much time the fallback lookup took.
@@ -35,6 +37,47 @@ checkout()  32.240 ms
 └── shipping()  6.465 ms
 ```
 
+## Catch a regression before merging
+
+Run the [orders example](https://github.com/firestar3/TraceFlow/blob/main/examples/orders.py)
+from a checkout of this repository. Both runs calculate the same total.
+
+```bash
+traceflow --json before.json examples/orders.py
+traceflow --json after.json examples/orders.py --uncached
+traceflow diff before.json after.json
+```
+
+The second run calls `lookup_price()` 101 times instead of once. The comparison
+shows where the extra work came from, even if the function moved to a different line.
+
+```text
+    +100 calls from orders.py:total()
+```
+
+To fail a CI job when any function gains calls, use
+`traceflow diff before.json after.json --fail-on-extra-calls 0`. This example exits
+with status 1. Use `--fail-on-extra-ms 25` for an extra 25 ms of cumulative self
+time per function. Equality passes. Use `--markdown` for a job summary or `--json`
+for all rows. The [CI guide](https://github.com/firestar3/TraceFlow/blob/main/docs/ci.md)
+shows how to compare two commits and interpret exit codes.
+
+## Trace a failing pytest test
+
+```bash
+python -m pip install --upgrade "traceflow-py[pytest]"
+python -m pytest --traceflow=failed
+```
+
+Open the HTML file listed under the failure. TraceFlow records each test body once
+and saves HTML and JSON in `.traceflow/` only for failures. Use `--traceflow=all`
+to include passing tests, `--traceflow-dir reports` to change the directory, or
+`--traceflow-max-calls 20000` for longer tests.
+
+Tracing is off by default. Setup, teardown, skips and expected failures are excluded.
+TraceFlow skips tests that already have a trace hook, for example from a debugger.
+It preserves the test outcome if it cannot write a report.
+
 ## Trace your own project
 
 ```bash
@@ -45,7 +88,8 @@ traceflow --html run.html --json run.json app.py --input orders.csv
 
 Put TraceFlow options **before** the script. Arguments after it go to the script.
 The script runs normally with your permissions, including any writes or network requests.
-TraceFlow writes to stderr so you can still pipe the program's stdout.
+Script tracing writes to stderr so you can still pipe the program's stdout.
+The separate `diff` command writes its comparison to stdout.
 
 | Option | What it does |
 | --- | --- |
@@ -137,7 +181,7 @@ exception messages or copies of values in other local variables.
 ## Development
 
 ```bash
-python -m pip install -e .
+python -m pip install -e ".[pytest]"
 python -m unittest discover -s tests -v
 ```
 

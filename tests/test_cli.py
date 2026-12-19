@@ -89,6 +89,28 @@ class TraceCommandTests(unittest.TestCase):
             self.assertGreaterEqual(call["duration_ms"], call["self_ms"])
             self.assertGreaterEqual(call["self_ms"], 0)
 
+    def test_zip_bytecode_outside_root_is_not_a_local_module(self):
+        import py_compile
+        import zipfile
+
+        module = self.root / "helper.py"
+        module.write_text("def helper(): return 42", encoding="utf-8")
+        compiled = py_compile.compile(str(module), dfile="my project/helper.py", doraise=True)
+        with zipfile.ZipFile(self.root / "external.zip", "w") as archive:
+            archive.write(compiled, "helper.pyc")
+        self.write_script("""
+            import sys
+            sys.path.insert(0, "external.zip")
+            from helper import helper
+            def run():
+                return helper()
+            print(run())
+        """)
+        result = self.cli("--root", self.project, "--json", self.report, self.script)
+        self.assertEqual(result.stdout, "42\n")
+        data = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertEqual([call["name"] for call in data["calls"]], ["run"])
+
     def test_limits_bound_the_trace_but_allow_script_to_finish(self):
         self.write_script("""
             def recurse(n):
@@ -120,9 +142,57 @@ class TraceCommandTests(unittest.TestCase):
         self.assertIn("ValueError: private-message", result.stderr)
         raw = self.report.read_text(encoding="utf-8")
         self.assertEqual(json.loads(raw)["calls"][0]["exception"], "ValueError")
+        self.assertTrue(json.loads(raw)["incomplete"])
         self.assertNotIn("private-message", raw)
         self.write_script("raise SystemExit(17)")
         self.cli(self.script, status=17)
+
+    def test_diff_finds_repeated_calls_and_applies_inclusive_limit(self):
+        example = Path(__file__).resolve().parents[1] / "examples" / "orders.py"
+        cached = self.cli("--json", "before.json", example)
+        repeated = self.cli("--json", "after.json", example, "--uncached")
+        self.assertEqual(cached.stdout, repeated.stdout)
+        args = ("diff", "before.json", "after.json")
+        text = self.cli(*args, "--fail-on-extra-calls", 100).stdout
+        self.assertIn("orders.py:lookup_price()", text)
+        self.assertIn("+100 calls from orders.py:total()", text)
+        failed = self.cli(*args, "--fail-on-extra-calls", 99, "--limit", 1,
+                          "--markdown", status=1)
+        self.assertIn("## TraceFlow comparison", failed.stdout)
+        self.assertIn("[over limit: calls]", failed.stdout)
+        self.assertIn("Showing 1 of 2", failed.stdout)
+        result = self.cli(*args, "--json", "--limit", 1, "--fail-on-extra-calls", 0, status=1)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["failed"])
+        self.assertEqual(len(report["functions"]), 2)
+        self.assertEqual(report["functions"][0]["caller"]["name"], "total")
+        self.assertEqual(result.stderr, "")
+
+    def test_diff_accepts_legacy_reports_and_checks_self_time(self):
+        call = dict(name="lookup", depth=0, filename="app.py", lineno=3,
+                    duration_ms=2, self_ms=2, exception=None)
+        for name, ms in (("a", 2), ("b", 7)):
+            call.update(duration_ms=ms, self_ms=ms)
+            data = dict(title="app.py", calls=[call], truncated=False)
+            (self.root / name).write_text(json.dumps(data), encoding="utf-8")
+        args = ("diff", "a", "b", "--fail-on-extra-ms")
+        self.cli(*args, 5)
+        self.assertIn("over limit: self_ms", self.cli(*args, 4.9, status=1).stdout)
+        for invalid in ("nan", "inf", -1):
+            self.assertNotIn("Traceback", self.cli(*args, invalid, status=2).stderr)
+
+    def test_diff_rejects_partial_runs_and_preserves_normal_system_exit(self):
+        self.write_script("def run(): pass\nrun()\nraise SystemExit(0)")
+        self.cli("--json", "good", self.script)
+        self.cli("diff", "good", "good", "--fail-on-extra-calls", 0)
+        self.write_script("def run(): pass\nrun()\nrun()\nraise SystemExit(3)")
+        self.cli("--json", "failed", self.script, status=3)
+        self.cli("--json", "short", "--max-calls", 1, self.script, status=3)
+        for name, message in (("failed", "incomplete"), ("short", "truncated"),
+                              ("absent", "cannot read")):
+            result = self.cli("diff", "good", name, status=2)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
     def test_invalid_options_and_unsafe_outputs_fail_before_execution(self):
         source = "print('executed')"

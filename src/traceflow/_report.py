@@ -2,6 +2,19 @@
 
 import json
 import pkgutil
+from dataclasses import asdict
+
+
+def render_json(title, calls, truncated=False, *, incomplete=False):
+    """Serialize the same report format for script and pytest runs."""
+    data = {
+        "title": title,
+        "truncated": truncated,
+        "calls": [asdict(call) for call in calls],
+    }
+    if incomplete:
+        data["incomplete"] = True
+    return json.dumps(data, indent=2, allow_nan=False)
 
 
 def render_html(title, calls, truncated=False):
