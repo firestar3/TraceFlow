@@ -1,0 +1,52 @@
+name: Test and package
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.7", "3.12", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install .
+      - run: python -m unittest discover -s tests -v
+      - run: traceflow --demo --html checkout.html --summary
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - run: python -m pip install --no-deps dist/*.whl
+      - run: test "v$(python -c 'import traceflow; print(traceflow.__version__)')" = "$GITHUB_REF_NAME"
+      - run: python -m unittest discover -s tests
+      - run: traceflow --demo --html checkout.html
+      - name: Publish GitHub release with a sample report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk '/^## / { if (++n > 1) exit; next } n == 1 { print }' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "TraceFlow $GITHUB_REF_NAME" \
+            --notes-file notes.md dist/*.whl dist/*.tar.gz checkout.html

@@ -20,6 +20,7 @@ _enabled = True
 
 _print_capturer_active = contextvars.ContextVar('print_capturer_active', default=None)
 _log_buffer = contextvars.ContextVar('log_buffer', default=None)
+_stdout_lock = _threading.Lock()
 
 _async_trace_state = _threading.local()
 
@@ -44,57 +45,99 @@ def _disable_async_trace():
             else:
                 _sys.settrace(_async_trace_state.old_trace)
 
+
+def _exception_message(exc):
+    """Formatting an exception must not replace the original error."""
+    try:
+        return str(exc)
+    except Exception:
+        return "<str error>"
+
+
+def _emit(log, msg):
+    """Keep trace output separate from the application's own print calls."""
+    buffer = _log_buffer.get()
+    if buffer is not None:
+        buffer.append((log, msg))
+    elif _print_capturer_active.get() is None:
+        log(msg)
+    else:
+        token = _print_capturer_active.set(None)
+        try:
+            log(msg)
+        finally:
+            _print_capturer_active.reset(token)
+
+
+class _LogBuffer:
+    def __init__(self):
+        self.lines = []
+        self.token = _log_buffer.set(self.lines)
+
+    def close(self):
+        _log_buffer.reset(self.token)
+        parent = _log_buffer.get()
+        if parent is not None:
+            parent.extend(self.lines)
+        else:
+            for log, msg in self.lines:
+                _emit(log, msg)
+
+
 class _MultiplexingStdout:
     def __init__(self, original_stdout):
         self._original = original_stdout
-        self._buffer = contextvars.ContextVar('stdout_buffer', default="")
+        self.users = 0
 
     def write(self, text):
         active = _print_capturer_active.get()
         if active is None:
-            self._original.write(text)
-            return
-
-        _print_capturer_active.set(None)
-        try:
-            log_func, prefix = active
-            buf = self._buffer.get() + text
-            if '\n' in buf:
-                lines = buf.split('\n')
-                for line in lines[:-1]:
-                    log_func(f"{prefix}· print: {line}")
-                self._buffer.set(lines[-1])
-            else:
-                self._buffer.set(buf)
-        finally:
-            _print_capturer_active.set(active)
+            return self._original.write(text)
+        lines = (active.pending + text).split("\n")
+        active.pending = lines.pop()
+        for line in lines:
+            active.emit(line)
+        return len(text)
 
     def flush(self):
         active = _print_capturer_active.get()
         if active is None:
-            self._original.flush()
-            return
-        
-        _print_capturer_active.set(None)
-        try:
-            buf = self._buffer.get()
-            if buf:
-                log_func, prefix = active
-                log_func(f"{prefix}· print: {buf}")
-                self._buffer.set("")
-        finally:
-            _print_capturer_active.set(active)
+            return self._original.flush()
+        active.flush()
 
     def __getattr__(self, name):
         return getattr(self._original, name)
 
-_original_stdout = None
 
-def _ensure_stdout_hook():
-    global _original_stdout
-    if _original_stdout is None:
-        _original_stdout = _sys.stdout
-        _sys.stdout = _MultiplexingStdout(_original_stdout)
+class _PrintCapture:
+    """Share a stdout hook while keeping partial lines local to each call."""
+
+    def __init__(self, log, prefix, export_json):
+        self.pending = ""
+        self.lines = [] if export_json else None
+        if export_json:
+            self.emit = self.lines.append
+        else:
+            self.emit = lambda line: log(f"{prefix}· print: {line}")
+        with _stdout_lock:
+            if not isinstance(_sys.stdout, _MultiplexingStdout):
+                _sys.stdout = _MultiplexingStdout(_sys.stdout)
+            self.stream = _sys.stdout
+            self.stream.users += 1
+        self.token = _print_capturer_active.set(self)
+
+    def flush(self):
+        if self.pending:
+            self.emit(self.pending)
+            self.pending = ""
+
+    def close(self):
+        _print_capturer_active.reset(self.token)
+        with _stdout_lock:
+            self.stream.users -= 1
+            if self.stream.users == 0 and _sys.stdout is self.stream:
+                _sys.stdout = self.stream._original
+        self.flush()
 
 
 def enable():
@@ -126,12 +169,13 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
         max_depth (int): Stop tracing beyond this call depth. None for unlimited.
         export_path (str): Write trace output to this file instead of stdout.
         track_vars (bool or list): Log local variable assignments. True for all variables,
-            or a list of variable name strings to track selectively (sync only).
+            or a list of variable name strings to track selectively.
         capture_prints (bool): Intercept print() calls and log them inline in the tree.
+            JSON records store these lines in the "prints" array.
         track_memory (bool): Track memory allocation delta and append to return line.
         logger (logging.Logger): A standard Python logger to emit trace lines to.
         log_level (int): The logging level to use (e.g., logging.DEBUG). Defaults to DEBUG if logger is provided.
-        mask_args (list): List of argument names (strings) to mask in the trace output.
+        mask_args (list): Argument names to mask, including individual **kwargs keys.
         track_return (bool): Whether to log the actual return value. Default True.
         assert_return (callable): A function that takes the return value and returns a bool.
             If False, logs an assertion warning in the trace.
@@ -169,9 +213,18 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
 
     # ── Helpers ─────────────────────────────────────────────────
 
+    mask_set = set(mask_args or ())
+    try:
+        signature = inspect.signature(func)
+    except Exception:
+        signature = None
+
     def _get_repr(val):
         """Return a repr string for *val*, truncated to *truncate_len* characters."""
-        s = repr(val)
+        try:
+            s = repr(val)
+        except Exception:
+            return "<repr error>"
         if truncate_len and len(s) > truncate_len:
             s = s[:truncate_len - 3] + "..."
         return s
@@ -192,12 +245,7 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
             print(msg)
 
     def _log(msg):
-        """Append to the current async buffer or log immediately."""
-        buf = _log_buffer.get()
-        if buf is not None:
-            buf.append((_actual_log, msg))
-        else:
-            _actual_log(msg)
+        _emit(_actual_log, msg)
 
     def _prefix(depth):
         """Build the tree prefix for a child node at the given depth."""
@@ -211,26 +259,27 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
 
     # ── Trace entry / exit ──────────────────────────────────────
 
+    def _format_arg(name, value):
+        if name in mask_set:
+            return "***"
+        if mask_set and signature is not None and isinstance(value, dict):
+            param = signature.parameters.get(name)
+            if param is not None and param.kind is inspect.Parameter.VAR_KEYWORD:
+                value = {k: "***" if k in mask_set else v for k, v in value.items()}
+        return _get_repr(value)
+
     def _get_masked_args(args, kwargs):
-        mask_set = set(mask_args) if mask_args else set()
         try:
-            sig = inspect.signature(func)
-            bound_args = sig.bind(*args, **kwargs)
-            bound_args.apply_defaults()
-            arg_dict = bound_args.arguments
-            
-            res_dict = {}
-            for k, v in arg_dict.items():
-                if k in mask_set:
-                    res_dict[k] = '***'
-                else:
-                    res_dict[k] = _get_repr(v)
-            return res_dict
-        except Exception:
-            res_dict = {f"pos_{i}": _get_repr(a) for i, a in enumerate(args)}
-            for k, v in kwargs.items():
-                res_dict[k] = '***' if k in mask_set else _get_repr(v)
-            return res_dict
+            bound = signature.bind(*args, **kwargs) if signature is not None else None
+        except TypeError:
+            bound = None
+        if bound is None:
+            # Without a reliable binding, any value could be a masked argument.
+            raw = {f"pos_{i}": a for i, a in enumerate(args)}
+            raw.update(kwargs)
+            return {k: "***" if mask_set else _get_repr(v) for k, v in raw.items()}
+        bound.apply_defaults()
+        return {k: _format_arg(k, v) for k, v in bound.arguments.items()}
 
     def _trace_call(args, kwargs, depth):
         """Print the function call line and return (start_time, arg_dict)."""
@@ -244,7 +293,8 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
             
         return _time.perf_counter() if track_time else None, arg_dict
 
-    def _trace_return(depth, start_time, arg_dict, result=None, exc=None, mem_diff=None):
+    def _trace_return(depth, start_time, arg_dict, result=None, exc=None, mem_diff=None,
+                      prints=None):
         """Print the return/exception line as the last child of the call, or emit JSON."""
         if export_json:
             import json
@@ -257,6 +307,8 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
                 "thread_id": threading.get_ident(),
                 "args": arg_dict,
             }
+            if prints is not None:
+                log_obj["prints"] = prints
             if track_time and start_time:
                 log_obj["duration_ms"] = (_time.perf_counter() - start_time) * 1000
             if track_memory and mem_diff is not None:
@@ -264,14 +316,14 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
             
             if exc is not None:
                 log_obj["exception"] = type(exc).__name__
-                log_obj["exception_msg"] = str(exc)
+                log_obj["exception_msg"] = _exception_message(exc)
             else:
                 if assert_return is not None:
                     try:
                         if not assert_return(result):
                             log_obj["assert_return_failed"] = True
                     except Exception as e:
-                        log_obj["assert_return_error"] = str(e)
+                        log_obj["assert_return_error"] = _exception_message(e)
                 if not track_return:
                     log_obj["return"] = "<hidden>"
                 else:
@@ -290,14 +342,14 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
 
         ret_prefix = _continuation(depth) + "└── "
         if exc is not None:
-            _log(f"{ret_prefix}{type(exc).__name__}: {str(exc)}{elapsed}{mem_str}")
+            _log(f"{ret_prefix}{type(exc).__name__}: {_exception_message(exc)}{elapsed}{mem_str}")
         else:
             if assert_return is not None:
                 try:
                     if not assert_return(result):
                         _log(f"{_continuation(depth)}│   · [WARNING] assert_return failed")
                 except Exception as e:
-                    _log(f"{_continuation(depth)}│   · [WARNING] assert_return raised {type(e).__name__}: {str(e)}")
+                    _log(f"{_continuation(depth)}│   · [WARNING] assert_return raised {type(e).__name__}: {_exception_message(e)}")
             
             if not track_return:
                 _log(f"{ret_prefix}return <hidden>{elapsed}{mem_str}")
@@ -325,10 +377,7 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
                         continue
                     if var_filter is not None and k not in var_filter:
                         continue
-                    try:
-                        current[k] = _get_repr(v)
-                    except Exception:
-                        current[k] = '<repr error>'
+                    current[k] = _format_arg(k, v)
 
                 if prev_locals[0] is None:
                     # First line event — capture parameters as baseline, don't log them
@@ -352,7 +401,51 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
 
     # ── Wrapper selection ───────────────────────────────────────
 
-    if inspect.iscoroutinefunction(func):
+    is_async = inspect.iscoroutinefunction(func)
+
+    class _TracedCall:
+        """Share one cleanup path for sync calls, awaits, errors and cancellation."""
+
+        def __init__(self, args, kwargs, depth):
+            self.depth = depth
+            self.result = None
+            self.mem_start = None
+            self.capture = None
+            self.buffer = _LogBuffer() if is_async or thread_safe else None
+            try:
+                self.start, self.arg_dict = _trace_call(args, kwargs, depth)
+                if track_memory:
+                    if not _tracemalloc.is_tracing():
+                        _tracemalloc.start()
+                    self.mem_start = _tracemalloc.get_traced_memory()[0]
+                if capture_prints:
+                    prefix = _continuation(depth) + "│   "
+                    self.capture = _PrintCapture(_log, prefix, export_json)
+            except BaseException:
+                if self.buffer:
+                    self.buffer.close()
+                raise
+
+        def __enter__(self):
+            self.token = _depth.set(self.depth + 1)
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            _depth.reset(self.token)
+            try:
+                if self.capture:
+                    self.capture.close()
+                mem_diff = None
+                if self.mem_start is not None:
+                    mem_diff = _tracemalloc.get_traced_memory()[0] - self.mem_start
+                _trace_return(self.depth, self.start, self.arg_dict, result=self.result,
+                              exc=exc, mem_diff=mem_diff,
+                              prints=self.capture.lines if self.capture else None)
+            finally:
+                if self.buffer:
+                    self.buffer.close()
+
+    if is_async:
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
             if not _enabled:
@@ -366,143 +459,63 @@ def watch(func=None, *, track_time=True, truncate_len=50, max_depth=None, export
                 finally:
                     _depth.reset(token)
 
-            # Create a localized buffer to prevent interleaved logs in concurrent async tasks
-            my_buffer = []
-            old_buffer = _log_buffer.get()
-            buffer_token = _log_buffer.set(my_buffer)
-
-            start_time, arg_dict = _trace_call(args, kwargs, depth)
-            token = _depth.set(depth + 1)
-            
-            print_token = None
-            if capture_prints:
-                _ensure_stdout_hook()
-                if export_json:
-                    print_token = _print_capturer_active.set((_log, ''))
-                else:
-                    print_token = _print_capturer_active.set((_log, _continuation(depth) + "│   "))
-                
-            mem_start = None
-            if track_memory:
-                if not _tracemalloc.is_tracing():
-                    _tracemalloc.start()
-                mem_start = _tracemalloc.get_traced_memory()[0]
-
-            if track_vars and not export_json:
+            with _TracedCall(args, kwargs, depth) as call:
                 coro = func(*args, **kwargs)
-                _enable_async_trace()
-                if hasattr(coro, 'cr_frame') and coro.cr_frame is not None:
-                    coro.cr_frame.f_trace = _make_var_tracer(depth, is_async=True)
-            else:
-                coro = func(*args, **kwargs)
-
-            try:
-                result = await coro
-                mem_diff = _tracemalloc.get_traced_memory()[0] - mem_start if track_memory and mem_start is not None else None
-                if print_token:
-                    _print_capturer_active.reset(print_token)
-                _depth.reset(token)
-                _trace_return(depth, start_time, arg_dict, result=result, mem_diff=mem_diff)
-                return result
-            except Exception as e:
-                mem_diff = _tracemalloc.get_traced_memory()[0] - mem_start if track_memory and mem_start is not None else None
-                if print_token:
-                    _print_capturer_active.reset(print_token)
-                _depth.reset(token)
-                _trace_return(depth, start_time, arg_dict, exc=e, mem_diff=mem_diff)
-                raise
-            finally:
                 if track_vars and not export_json:
-                    _disable_async_trace()
-                _log_buffer.reset(buffer_token)
-                if old_buffer is not None:
-                    old_buffer.extend(my_buffer)
+                    _enable_async_trace()
+                    try:
+                        if getattr(coro, 'cr_frame', None) is not None:
+                            coro.cr_frame.f_trace = _make_var_tracer(depth, is_async=True)
+                        call.result = await coro
+                    finally:
+                        _disable_async_trace()
                 else:
-                    for log_func, msg in my_buffer:
-                        log_func(msg)
+                    call.result = await coro
+                return call.result
         return async_wrapper
-    else:
-        @functools.wraps(func)
-        def sync_wrapper(*args, **kwargs):
-            if not _enabled:
-                return func(*args, **kwargs)
 
-            depth = _depth.get()
-            if max_depth is not None and depth >= max_depth:
-                token = _depth.set(depth + 1)
-                try:
-                    return func(*args, **kwargs)
-                finally:
-                    _depth.reset(token)
+    @functools.wraps(func)
+    def sync_wrapper(*args, **kwargs):
+        if not _enabled:
+            return func(*args, **kwargs)
 
-            if thread_safe:
-                my_buffer = []
-                old_buffer = _log_buffer.get()
-                buffer_token = _log_buffer.set(my_buffer)
-
-            start_time, arg_dict = _trace_call(args, kwargs, depth)
+        depth = _depth.get()
+        if max_depth is not None and depth >= max_depth:
             token = _depth.set(depth + 1)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                _depth.reset(token)
 
-            print_token = None
-            if capture_prints:
-                _ensure_stdout_hook()
-                if export_json:
-                    print_token = _print_capturer_active.set((_log, ''))
-                else:
-                    print_token = _print_capturer_active.set((_log, _continuation(depth) + "│   "))
-
-            mem_start = None
-            if track_memory:
-                if not _tracemalloc.is_tracing():
-                    _tracemalloc.start()
-                mem_start = _tracemalloc.get_traced_memory()[0]
-
+        with _TracedCall(args, kwargs, depth) as call:
             if track_vars and not export_json:
                 old_trace = _sys.gettrace()
                 _sys.settrace(_make_var_tracer(depth))
-
-            try:
-                result = func(*args, **kwargs)
-            except Exception as e:
-                if track_vars and not export_json:
+                try:
+                    call.result = func(*args, **kwargs)
+                finally:
                     _sys.settrace(old_trace)
-                mem_diff = _tracemalloc.get_traced_memory()[0] - mem_start if track_memory and mem_start is not None else None
-                if print_token:
-                    _print_capturer_active.reset(print_token)
-                _depth.reset(token)
-                _trace_return(depth, start_time, arg_dict, exc=e, mem_diff=mem_diff)
-                raise
             else:
-                if track_vars and not export_json:
-                    _sys.settrace(old_trace)
-                mem_diff = _tracemalloc.get_traced_memory()[0] - mem_start if track_memory and mem_start is not None else None
-                if print_token:
-                    _print_capturer_active.reset(print_token)
-                _depth.reset(token)
-                _trace_return(depth, start_time, arg_dict, result=result, mem_diff=mem_diff)
-                return result
-            finally:
-                if thread_safe:
-                    _log_buffer.reset(buffer_token)
-                    if old_buffer is not None:
-                        old_buffer.extend(my_buffer)
-                    else:
-                        for log_func, msg in my_buffer:
-                            log_func(msg)
-        return sync_wrapper
+                call.result = func(*args, **kwargs)
+            return call.result
+    return sync_wrapper
 
-def watch_class(*args, **kwargs):
-    """
-    Class decorator that automatically applies @watch to all methods 
-    (including __init__ and properties, excluding other dunder methods).
-    Accepts the same arguments as @watch.
-    """
-    def decorator(cls):
-        for name, method in inspect.getmembers(cls):
-            if inspect.isroutine(method) and (not name.startswith('__') or name == '__init__'):
-                setattr(cls, name, watch(*args, **kwargs)(method))
-        return cls
-    return decorator
+
+def watch_class(cls=None, **kwargs):
+    """Apply @watch to Python methods, including __init__ and class/static methods."""
+    if cls is None:
+        return functools.partial(watch_class, **kwargs)
+
+    for name in dir(cls):
+        if name.startswith('__') and name != '__init__':
+            continue
+        # Look up the raw descriptor so class access does not bind it too early.
+        method = inspect.getattr_static(cls, name, None)
+        if isinstance(method, (classmethod, staticmethod)) and inspect.isfunction(method.__func__):
+            setattr(cls, name, type(method)(watch(method.__func__, **kwargs)))
+        elif inspect.isfunction(method):
+            setattr(cls, name, watch(method, **kwargs))
+    return cls
 
 
 # ── Context Manager ─────────────────────────────────────────────
@@ -566,11 +579,7 @@ class watch_block:
             print(msg)
 
     def _log(self, msg):
-        buf = _log_buffer.get()
-        if buf is not None:
-            buf.append((self._actual_log, msg))
-        else:
-            self._actual_log(msg)
+        _emit(self._actual_log, msg)
 
     @staticmethod
     def _prefix(depth):
@@ -592,26 +601,17 @@ class watch_block:
         self._active = True
         self._depth = _depth.get()
         
-        self._buffer_token = None
-        if self._thread_safe:
-            self._my_buffer = []
-            self._old_buffer = _log_buffer.get()
-            self._buffer_token = _log_buffer.set(self._my_buffer)
+        self._buffer = _LogBuffer() if self._thread_safe else None
 
         if not self._export_json:
             self._log(f"{self._prefix(self._depth)}{self._name}")
             
         self._depth_token = _depth.set(self._depth + 1)
 
-        self._print_token = None
+        self._capture = None
         if self._capture_prints:
-            _ensure_stdout_hook()
-            if self._export_json:
-                self._print_token = _print_capturer_active.set((self._log, ''))
-            else:
-                self._print_token = _print_capturer_active.set(
-                    (self._log, self._continuation(self._depth) + "│   ")
-                )
+            prefix = self._continuation(self._depth) + "│   "
+            self._capture = _PrintCapture(self._log, prefix, self._export_json)
 
         self._mem_start = None
         if self._track_memory:
@@ -626,6 +626,17 @@ class watch_block:
         if not self._active:
             return False
 
+        _depth.reset(self._depth_token)
+        try:
+            if self._capture:
+                self._capture.close()
+            self._log_exit(exc_val)
+        finally:
+            if self._buffer:
+                self._buffer.close()
+        return False  # do not suppress exceptions
+
+    def _log_exit(self, exc_val):
         elapsed = ""
         if self._track_time and self._start_time is not None:
             elapsed = f" [{_time.perf_counter() - self._start_time:.4f}s]"
@@ -638,11 +649,6 @@ class watch_block:
             else:
                 mem_str = f" [{mem_diff / 1024 / 1024:.4f} MB]"
 
-        if self._print_token:
-            _print_capturer_active.reset(self._print_token)
-
-        _depth.reset(self._depth_token)
-
         if self._export_json:
             import json
             import threading
@@ -654,6 +660,8 @@ class watch_block:
                 "thread_id": threading.get_ident(),
                 "args": {},
             }
+            if self._capture:
+                log_obj["prints"] = self._capture.lines
             if self._track_time and self._start_time:
                 log_obj["duration_ms"] = (_time.perf_counter() - self._start_time) * 1000
             if self._track_memory and self._mem_start is not None:
@@ -661,22 +669,12 @@ class watch_block:
                 log_obj["memory_diff_mb"] = mem_diff / 1024 / 1024
             if exc_val is not None:
                 log_obj["exception"] = type(exc_val).__name__
-                log_obj["exception_msg"] = str(exc_val)
+                log_obj["exception_msg"] = _exception_message(exc_val)
             
             self._log(json.dumps(log_obj))
         else:
             ret_prefix = self._continuation(self._depth) + "└── "
             if exc_val is not None:
-                self._log(f"{ret_prefix}{type(exc_val).__name__}: {str(exc_val)}{elapsed}{mem_str}")
+                self._log(f"{ret_prefix}{type(exc_val).__name__}: {_exception_message(exc_val)}{elapsed}{mem_str}")
             else:
                 self._log(f"{ret_prefix}done{elapsed}{mem_str}")
-
-        if self._thread_safe:
-            _log_buffer.reset(self._buffer_token)
-            if self._old_buffer is not None:
-                self._old_buffer.extend(self._my_buffer)
-            else:
-                for log_func, msg in self._my_buffer:
-                    log_func(msg)
-
-        return False  # do not suppress exceptions

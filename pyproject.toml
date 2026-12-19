@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "traceflow-py"
-version = "1.8.4"
-description = "A lightweight decorator for visually tracing Python function calls with indented call trees, timing, variable tracking, and async support."
+version = "1.9.0"
+description = "Trace Python scripts without code changes. Explore call trees, timing and exceptions in your terminal or an offline HTML report."
 readme = "README.md"
 license = { text = "MIT License" }
 requires-python = ">=3.7"
@@ -21,6 +21,9 @@ keywords = [
     "recursion",
     "async",
     "logging",
+    "cli",
+    "profiler",
+    "html-report",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -35,13 +38,23 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Operating System :: OS Independent",
 ]
+
+[project.scripts]
+traceflow = "traceflow.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Firestar3/TraceFlow"
 Repository = "https://github.com/Firestar3/TraceFlow"
 "Bug Tracker" = "https://github.com/Firestar3/TraceFlow/issues"
+Changelog = "https://github.com/Firestar3/TraceFlow/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/Firestar3/TraceFlow#readme"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+traceflow = ["_report.html"]

@@ -1,0 +1,213 @@
+import asyncio
+import io
+import json
+import sys
+import unittest
+from contextlib import redirect_stdout
+from dataclasses import dataclass
+
+from traceflow import watch, watch_block, watch_class
+
+
+def records(stream):
+    return [json.loads(line) for line in stream.getvalue().splitlines()]
+
+
+class WatchTests(unittest.TestCase):
+    def test_masking_does_not_touch_original_kwargs(self):
+        @watch(export_json=True, mask_args=["password", "token"], track_return=False)
+        def login(password, **options):
+            return password, options
+
+        with redirect_stdout(io.StringIO()) as output:
+            result = login("secret1", token="secret2", user="ann")
+        self.assertEqual(result, ("secret1", {"token": "secret2", "user": "ann"}))
+        self.assertNotIn("secret", output.getvalue())
+        record, = records(output)
+        self.assertEqual(record["args"]["password"], "***")
+        self.assertIn("***", record["args"]["options"])
+        self.assertIn("ann", record["args"]["options"])
+        self.assertEqual(record["return"], "<hidden>")
+
+    def test_failed_binding_masks_positional_and_variadic_arguments(self):
+        @watch(mask_args=["password", "extras"])
+        def login(password, user, **extras):
+            pass
+
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(TypeError):
+            login("secret1", token="secret2")
+        self.assertNotIn("secret", output.getvalue())
+        self.assertIn("TypeError", output.getvalue())
+
+    def test_masked_locals_and_kwargs_stay_masked_after_changes(self):
+        @watch(mask_args=["password", "token"], track_vars=True)
+        def login(password, **options):
+            password = "secret2"
+            options["other"] = 2
+            return True
+
+        with redirect_stdout(io.StringIO()) as output:
+            login("secret1", token="secret3")
+        self.assertNotIn("secret", output.getvalue())
+        self.assertIn("other", output.getvalue())
+
+    def test_repr_failure_preserves_result_and_does_not_unmask_arguments(self):
+        class Broken:
+            def __repr__(self):
+                raise RuntimeError("oops")
+
+        @watch(mask_args=["token"])
+        def echo(token, obj):
+            return obj
+
+        obj = Broken()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertIs(echo("secret", obj), obj)
+        self.assertNotIn("secret", output.getvalue())
+        self.assertEqual(output.getvalue().count("<repr error>"), 2)
+
+    def test_error_formatting_preserves_the_original_exception(self):
+        @dataclass(frozen=True)
+        class CustomError(Exception):
+            def __str__(self):
+                raise RuntimeError("cannot format error")
+
+        error = CustomError()
+
+        @watch(export_json=True)
+        def fail():
+            raise error
+
+        with redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(CustomError) as caught:
+                fail()
+        self.assertIs(caught.exception, error)
+        record, = records(output)
+        self.assertEqual(record["exception"], "CustomError")
+        self.assertEqual(record["exception_msg"], "<str error>")
+
+    def test_nested_json_prints_and_partial_lines(self):
+        @watch(capture_prints=True, export_json=True)
+        def inner():
+            print("first\nsecond")
+            print("last", end="")
+
+        for _ in range(2):
+            with redirect_stdout(io.StringIO()) as output:
+                with watch_block("outer", capture_prints=True, export_json=True):
+                    print("before", end="")
+                    inner()
+                    print(" after")
+                self.assertIs(sys.stdout, output)
+            child, parent = records(output)
+            self.assertEqual(child["prints"], ["first", "second", "last"])
+            self.assertEqual(parent["prints"], ["before after"])
+            self.assertEqual((child["depth"], parent["depth"]), (1, 0))
+
+    def test_text_capture_restores_stdout_and_flushes_partial_lines(self):
+        @watch(track_time=False, capture_prints=True)
+        def echo():
+            print("first", end="", flush=True)
+            print("second", end="")
+
+        with redirect_stdout(io.StringIO()) as output:
+            echo()
+            self.assertIs(sys.stdout, output)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "echo()", "│   · print: first", "│   · print: second", "└── return None",
+        ])
+
+    def test_base_exception_restores_sync_state(self):
+        @watch(track_vars=True, capture_prints=True, thread_safe=True)
+        def abort():
+            raise KeyboardInterrupt
+
+        @watch(track_time=False)
+        def next_call():
+            return 42
+
+        old_trace = sys.gettrace()
+        with redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(KeyboardInterrupt):
+                abort()
+            self.assertIs(sys.gettrace(), old_trace)
+            self.assertIs(sys.stdout, output)
+            next_call()
+        self.assertIn("KeyboardInterrupt", output.getvalue())
+        self.assertIn("\nnext_call()\n", output.getvalue())
+
+    def test_async_cancellation_and_bad_arguments_restore_state(self):
+        @watch(track_vars=True, capture_prints=True)
+        async def abort(arg):
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError()
+
+        @watch(track_time=False)
+        async def next_call():
+            return 42
+
+        async def run():
+            old_trace = sys.gettrace()
+            with redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(asyncio.CancelledError):
+                    await abort(1)
+                with self.assertRaises(TypeError):
+                    await abort()
+                self.assertIs(sys.gettrace(), old_trace)
+                self.assertIs(sys.stdout, output)
+                await next_call()
+            self.assertIn("\nabort()\n", output.getvalue())
+            self.assertIn("\nnext_call()\n", output.getvalue())
+
+        asyncio.run(run())
+
+    def test_concurrent_prints_are_separate_in_json(self):
+        @watch(capture_prints=True, export_json=True)
+        async def run(value):
+            print(value, end="")
+            await asyncio.sleep(0)
+            print("!")
+            if value == "bad":
+                raise ValueError()
+            return value
+
+        async def main():
+            await asyncio.gather(run("ok"), run("bad"), return_exceptions=True)
+
+        with redirect_stdout(io.StringIO()) as output:
+            asyncio.run(main())
+            self.assertIs(sys.stdout, output)
+        logged = records(output)
+        self.assertEqual(len(logged), 2)
+        by_input = {row["args"]["value"]: row for row in logged}
+        self.assertEqual(by_input["'ok'"]["prints"], ["ok!"])
+        self.assertEqual(by_input["'bad'"]["prints"], ["bad!"])
+        self.assertEqual(by_input["'bad'"]["exception"], "ValueError")
+
+    def test_watch_class_preserves_binding(self):
+        for decorate in (watch_class, watch_class(), watch_class(track_time=False)):
+            @decorate
+            class Example:
+                @staticmethod
+                def add(a, b):
+                    return a + b
+
+                @classmethod
+                def identity(cls):
+                    return cls
+
+                def instance(self):
+                    return self
+
+            class Child(Example):
+                pass
+
+            with redirect_stdout(io.StringIO()) as output:
+                obj = Child()
+                self.assertIs(obj.instance(), obj)
+                self.assertEqual(obj.add(1, 2), 3)
+                self.assertEqual(Example.add(2, 3), 5)
+                self.assertIs(Child.identity(), Child)
+                self.assertIs(obj.identity(), Child)
+            self.assertIn("identity(", output.getvalue())
+            self.assertIn("add(", output.getvalue())

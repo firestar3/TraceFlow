@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>TraceFlow report</title>
+<style>
+:root {
+  --ink: #17292c;
+  --muted: #52646b;
+  --line: #d9e2df;
+  --green: #006c55;
+  --child: #429882;
+  --error: #ad3126;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font: 14px/1.5 system-ui, sans-serif;
+  color: var(--ink);
+  background: #f6f9f8;
+  font-variant-numeric: tabular-nums;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { max-width: 1240px; margin: auto; padding: 0 min(4%, 48px) 40px }
+header, .overview, .summary, .toolbar, .views, label, footer, .pages, .legend {
+  display: flex; gap: 18px; align-items: center; flex-wrap: wrap;
+}
+header { padding: 20px 0; gap: 10px; color: var(--muted) }
+header strong { font-size: 19px; letter-spacing: -.6px; color: var(--ink) }
+header svg { color: var(--green) }
+header span { margin-left: 4px; padding-left: 14px; border-left: 1px solid #b5c6bf }
+.overview, .toolbar, footer { justify-content: space-between }
+.overview { margin: 14px 0 24px; gap: 8px }
+h1 { font-size: clamp(24px, 3vw, 32px); letter-spacing: -.03em; margin: 0; overflow-wrap: anywhere }
+.summary { gap: 6px 22px; color: var(--muted) }
+.summary b { font-size: 17px; color: var(--ink) }
+.error, .summary .error b { color: var(--error) }
+#warning { padding: 12px 16px; background: #fff1da; color: #803f09 }
+section { background: white; border: 1px solid var(--line); border-radius: 10px }
+.toolbar { padding: 10px 18px; gap: 10px 18px }
+.views { gap: 4px; margin-right: auto }
+button, input { color: inherit; font: inherit; border-radius: 5px; background: white }
+button { font-weight: 550; padding: 6px 12px; border: 0; cursor: pointer }
+button:enabled:hover { background: #eaf3f0; text-decoration: underline }
+button:enabled:active { background: #c6e6dc }
+button:disabled { color: var(--muted); cursor: not-allowed }
+button[aria-pressed=true] { color: var(--green); background: #def3eb; font-weight: 700 }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--green); outline-offset: 2px }
+label { gap: 8px; cursor: pointer; color: var(--muted); font-size: 13px }
+input[type=search] { width: 220px; padding: 7px 10px; border: 1px solid #819692 }
+input::placeholder { color: var(--muted) }
+input[type=checkbox] { cursor: pointer; margin: 0; width: 16px; height: 16px; accent-color: var(--green) }
+table { table-layout: fixed; border-collapse: collapse; width: 100%; text-align: left }
+th, td { padding: 9px 12px; border-block: 1px solid var(--line); overflow-wrap: anywhere }
+th { background: #eff4f2; color: var(--muted); font-size: 13px; font-weight: 600; position: sticky; top: 0; z-index: 1 }
+td { font: 14px/1.5 var(--mono) }
+th:first-child, td:first-child { padding-left: 20px }
+th:last-child, td:last-child { padding-right: 20px }
+th.source { width: 23% }
+th.share { width: 21% }
+td.source, .compact { color: var(--muted); font-size: 12px }
+.number { text-align: right; width: 110px }
+tbody tr:hover { background: #f7fbfa }
+.function { padding-block: 4px }
+.name { display: block; font-weight: 600; padding: 6px 0 6px 24px; text-align: left; position: relative }
+button.name { background: transparent; width: 100%; overflow-wrap: anywhere }
+button.name::before {
+  content: ""; position: absolute; left: 6px; top: 12px;
+  width: 6px; height: 6px; border-right: 2px solid; border-bottom: 2px solid; transform: rotate(-45deg)
+}
+button.name[aria-expanded=true]::before { transform: rotate(45deg); top: 10px }
+span.name::before {
+  content: ""; position: absolute; left: 8px; top: 16px; width: 5px; height: 5px;
+  border-radius: 50%; background: #718c88
+}
+.branch { margin-left: min(calc(var(--depth) * 20px), 45%); position: relative }
+.nested::before {
+  content: ""; position: absolute; height: 22px; width: 9px; top: -5px; left: -10px;
+  border: solid #afc3bc; border-width: 0 0 1px 1px; border-bottom-left-radius: 4px
+}
+.context { color: var(--muted) }
+.function .error, .compact { display: block; padding: 0 0 5px 24px; font-size: 12px }
+.compact { display: none }
+.track { background: #edf2f1; height: 10px; border-radius: 2px; overflow: hidden; display: flex }
+.own { background: #004332 }
+.children { background: var(--child) }
+footer { padding: 14px 20px; gap: 10px 16px; color: var(--muted); font-size: 13px }
+.legend, .pages { gap: 6px 12px }
+.legend i { display: inline-block; width: 12px; height: 10px; border-radius: 2px; margin-right: 5px }
+.pages button { color: var(--green); border: 1px solid var(--line) }
+#message { margin: 0; padding: 36px 20px; text-align: center; color: var(--muted) }
+@media (max-width: 860px) {
+  .source { display: none }
+  .compact { display: block }
+  .branch { margin-left: min(calc(var(--depth) * 14px), 32%) }
+}
+@media (max-width: 660px) {
+  body { padding-inline: 12px }
+  header { padding: 14px 0 }
+  .overview { margin: 6px 0 16px }
+  .summary { gap: 4px 12px; font-size: 13px }
+  .summary b { font-size: 14px }
+  .toolbar, footer { padding: 8px 10px; gap: 4px 10px }
+  button, label { min-height: 44px }
+  .views button { padding-inline: 8px }
+  .search { width: 100%; flex-wrap: nowrap }
+  input[type=search] { flex: 1; width: 0; font-size: 16px }
+  th, td { padding: 8px 4px }
+  th:first-child, td:first-child { padding-left: 9px }
+  th:last-child, td:last-child { padding-right: 9px }
+  .number { width: 78px }
+  td { font-size: 12px }
+  .share, .legend { display: none }
+  .branch { margin-left: min(calc(var(--depth) * 12px), 24%) }
+  button.name::before { top: 18px }
+  button.name[aria-expanded=true]::before { top: 16px }
+  .nested::before { left: -7px; width: 6px }
+}
+</style>
+</head>
+<body>
+<header>
+  <svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="2.8" aria-hidden="true">
+    <path d="M5 5v13q0 5 5 5h10M5 7q0 6 6 6h7"/>
+    <path stroke-width="6" stroke-linecap="round" d="M5 4h16M16 13h7M21 23h2"/>
+  </svg>
+  <strong>TraceFlow</strong> <span>Execution report</span>
+</header>
+<main>
+  <div class="overview"><h1></h1><div class="summary"></div></div>
+  <p id="warning" hidden>Call limit reached. Increase <code>--max-calls</code> to record more calls.</p>
+  <section aria-label="Recorded calls">
+    <div class="toolbar" hidden>
+      <div class="views" role="group" aria-label="Report view">
+        <button id="tree" aria-pressed="true">Call tree</button>
+        <button id="hot" aria-pressed="false">Hotspots</button>
+      </div>
+      <label id="exceptions" hidden><input type="checkbox" id="errors">Exceptions only</label>
+      <label class="search">Search <input type="search" id="search" placeholder="Function, file or exception"></label>
+    </div>
+    <table aria-label="Call tree" hidden>
+      <thead><tr>
+        <th scope="col">Function</th>
+        <th scope="col" class="source">Source</th>
+        <th scope="col" class="share">Share of traced time</th>
+        <th scope="col" class="number" id="stat">Total</th>
+        <th scope="col" class="number" title="Time excluding recorded child calls">Self</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    <p id="message" role="status">Open this file in a browser with JavaScript enabled to explore the trace.</p>
+    <footer hidden>
+      <div class="legend">
+        <span><i class="own"></i>Self time</span>
+        <span id="nested"><i class="children"></i>Child calls</span>
+        <span id="ranked" hidden>Ranked by self time across matching calls</span>
+      </div>
+      <div class="pages">
+        <span id="count" role="status"></span>
+        <button id="prev">Previous</button><button id="next">Next</button>
+      </div>
+    </footer>
+  </section>
+</main>
+<script id="trace" type="application/json">{{trace}}</script>
+<script>
+"use strict";
+const $ = selector => document.querySelector(selector);
+const report = JSON.parse($("#trace").textContent);
+const calls = report.calls;
+const pageSize = 150;
+let page = 0, hotspots = false, traced = 0;
+const collapsed = new Set();
+const filtered = new Set();
+
+function element(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function time(ms) {
+  if (ms >= 1000) return (ms / 1000).toFixed(2) + " s";
+  if (ms >= 1) return ms.toFixed(2) + " ms";
+  return Math.round(ms * 1000) + " µs";
+}
+
+function summary(value, label, cls) {
+  const stat = element("span", cls);
+  stat.append(element("b", "", value), " " + label);
+  $(".summary").append(stat);
+}
+
+function initialize() {
+  document.title = report.title + " | TraceFlow";
+  $("h1").textContent = report.title;
+  $("#warning").hidden = !report.truncated;
+  const stack = [];
+  let errors = 0;
+  calls.forEach((call, index) => {
+    call.index = index;
+    call.parent = stack[call.depth - 1];
+    stack[call.depth] = call;
+    if (!call.depth) traced += call.total;
+    if (call.error) errors++;
+    call.search = [call.name, call.source, call.error].join(" ").toLowerCase();
+  });
+  summary(time(traced), "traced");
+  summary(calls.length.toLocaleString(), calls.length === 1 ? "call" : "calls");
+  if (errors) summary(errors.toLocaleString(), errors === 1 ? "call with an exception" : "calls with exceptions", "error");
+  $("#exceptions").hidden = !errors;
+  $(".toolbar").hidden = !calls.length;
+  render();
+}
+
+function tree(matches, closed) {
+  // Retain the path to every search hit, even across collapsed branches.
+  const visible = new Set(matches);
+  for (const call of matches) {
+    let parent = call.parent;
+    while (parent && !visible.has(parent)) {
+      visible.add(parent);
+      parent = parent.parent;
+    }
+  }
+  const path = calls.filter(call => visible.has(call));
+  let hiddenBelow = Infinity;
+  return path.filter((call, i) => {
+    if (call.depth > hiddenBelow) return false;
+    call.branch = i + 1 < path.length && path[i + 1].depth > call.depth;
+    hiddenBelow = closed.has(call) ? call.depth : Infinity;
+    return true;
+  });
+}
+
+function aggregate(matches) {
+  const groups = new Map();
+  for (const call of matches) {
+    const key = JSON.stringify([call.source, call.name]);
+    if (!groups.has(key)) {
+      groups.set(key, {name: call.name, source: call.source, count: 0, self: 0, errors: 0});
+    }
+    const group = groups.get(key);
+    group.count++;
+    group.self += call.self;
+    if (call.error) {
+      group.errors++;
+      group.error = group.errors === 1 ? call.error : group.errors + " calls with exceptions";
+    }
+  }
+  return Array.from(groups.values()).sort((a, b) => b.self - a.self);
+}
+
+function bar(call) {
+  const track = element("div", "track");
+  const own = element("span", "own");
+  const child = element("span", "children");
+  const nested = hotspots ? 0 : Math.max(0, call.total - call.self);
+  const scale = traced ? 100 / traced : 0;
+  own.style.width = call.self * scale + "%";
+  child.style.width = nested * scale + "%";
+  track.append(own, child);
+  track.title = ((call.self + nested) * scale).toFixed(1) + "% of traced time";
+  return track;
+}
+
+function row(call, closed) {
+  const tr = element("tr");
+  if (!hotspots && !call.match) tr.className = "context";
+  const fn = element("td", "function");
+  const branch = element("div", call.depth ? "branch nested" : "branch");
+  branch.style.setProperty("--depth", call.depth || 0);
+  const name = element(call.branch ? "button" : "span", "name", call.name);
+  if (call.branch) {
+    name.id = "call-" + call.index;
+    name.setAttribute("aria-expanded", !closed.has(call));
+    name.onclick = () => {
+      if (!closed.delete(call)) closed.add(call);
+      render();
+      $("#" + name.id).focus({preventScroll: true});
+    };
+  }
+  branch.append(name);
+  if (call.error) branch.append(element("span", "error", call.error));
+  branch.append(element("span", "compact", call.source));
+  fn.append(branch);
+  const share = element("td", "share");
+  share.append(bar(call));
+  const stat = hotspots ? call.count.toLocaleString() : time(call.total);
+  tr.append(fn, element("td", "source", call.source), share,
+            element("td", "number", stat), element("td", "number", time(call.self)));
+  return tr;
+}
+
+function render() {
+  const query = $("#search").value.trim().toLowerCase();
+  const errors = $("#errors").checked;
+  const closed = query || errors ? filtered : collapsed;
+  const matches = calls.filter(call => {
+    call.match = (!errors || !!call.error) && call.search.includes(query);
+    return call.match;
+  });
+  const rows = hotspots ? aggregate(matches) : tree(matches, closed);
+  $("#tree").setAttribute("aria-pressed", !hotspots);
+  $("#hot").setAttribute("aria-pressed", hotspots);
+  $("#stat").textContent = hotspots ? "Calls" : "Total";
+  $("table").setAttribute("aria-label", hotspots ? "Functions by self time" : "Call tree");
+  $("#nested").hidden = hotspots;
+  $("#ranked").hidden = !hotspots;
+  $("#message").hidden = !!rows.length;
+  $("table").hidden = $("footer").hidden = !rows.length;
+  if (!rows.length) {
+    $("#message").textContent = calls.length ? "No matching calls. Try a different search or clear the filters."
+      : "No calls recorded. Try --root DIR to include functions from other files in the project.";
+    return;
+  }
+  const start = page * pageSize;
+  const end = Math.min(rows.length, start + pageSize);
+  const body = $("tbody");
+  body.textContent = "";
+  for (const call of rows.slice(start, end)) body.append(row(call, closed));
+  $("#prev").hidden = page === 0;
+  $("#next").hidden = end === rows.length;
+  const range = rows.length > pageSize ? (start + 1) + "–" + end + " of " : "";
+  const unit = hotspots ? "function" : "visible call";
+  const hits = !hotspots && (query || errors) ? matches.length + " matched · " : "";
+  $("#count").textContent = hits + range + rows.length + " " + unit + (rows.length === 1 ? "" : "s");
+}
+
+function update(view) {
+  hotspots = view;
+  page = 0;
+  filtered.clear();
+  render();
+}
+
+function move(delta) {
+  page += delta;
+  render();
+  $(".toolbar").scrollIntoView();
+  $(hotspots ? "#hot" : "#tree").focus({preventScroll: true});
+}
+
+$("#tree").onclick = () => update(false);
+$("#hot").onclick = () => update(true);
+$("#search").oninput = $("#errors").onchange = () => update(hotspots);
+$("#prev").onclick = () => move(-1);
+$("#next").onclick = () => move(1);
+initialize();
+</script>
+</body>
+</html>
