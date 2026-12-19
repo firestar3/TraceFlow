@@ -1,9 +1,4 @@
-"""
-Core implementation of the TraceFlow @watch decorator.
-
-This module contains all tracing logic: call tree rendering, timing,
-variable state tracking, truncation, exception handling, and async support.
-"""
+"""Public tracing decorators, named blocks and runtime controls."""
 
 import contextvars
 import functools
@@ -14,9 +9,8 @@ import threading as _threading
 from ._output import Output
 from ._trace import Trace, TraceOptions, continuation, depth as _depth
 
-# ── Global State ────────────────────────────────────────────────
-
 _enabled = True
+# A shared block needs one entry per nested use, including disabled entries.
 _block_entries = contextvars.ContextVar("traceflow_blocks", default=None)
 _async_trace_state = _threading.local()
 
@@ -54,8 +48,6 @@ def is_enabled():
     return _enabled
 
 
-# ── Decorator ───────────────────────────────────────────────────
-
 def watch(
     func=None, *, track_time=True, truncate_len=50, max_depth=None,
     export_path=None, track_vars=False, capture_prints=False, track_memory=False,
@@ -69,41 +61,45 @@ def watch(
         track_time (bool): Append execution time to each return line. Default True.
         truncate_len (int): Max characters for argument/return repr. 0 or None to disable.
         max_depth (int): Stop tracing beyond this call depth. None for unlimited.
-        export_path (str): Write trace output to this file instead of stdout.
+        export_path (str or Path): Append trace lines to a UTF-8 file. Failed writes
+            issue a RuntimeWarning and are retried on subsequent lines.
         track_vars (bool or list): Log local variable assignments. True for all variables,
             or a list of variable name strings to track selectively.
         capture_prints (bool): Intercept print() calls and log them inline in the tree.
             JSON records store these lines in the "prints" array.
-        track_memory (bool): Track memory allocation delta and append to return line.
+        track_memory (bool): Include the process-wide change in traced memory.
+            TraceFlow stops only sessions it started, after the last measurement.
         logger (logging.Logger): A standard Python logger to emit trace lines to.
         log_level (int): The logging level to use (e.g., logging.DEBUG). Defaults to DEBUG if logger is provided.
         mask_args (list): Argument names to mask, including individual **kwargs keys.
         track_return (bool): Whether to log the actual return value. Default True.
         assert_return (callable): A function that takes the return value and returns a bool.
             If False, logs an assertion warning in the trace.
+        export_json (bool): Emit one JSON record per completed call.
+        thread_safe (bool): Buffer trace lines until the outer buffered call finishes.
 
     Returns:
         The decorated function (sync or async wrapper).
 
     Example::
 
-        @watch(track_time=True)
-        def fibonacci(n):
-            if n <= 1:
-                return n
-            return fibonacci(n - 1) + fibonacci(n - 2)
-
-        fibonacci(3)
-        # fibonacci(3)
-        # ├── fibonacci(2)
-        # │   ├── fibonacci(1)
-        # │   │   └── return 1 [0.0003s]
-        # │   ├── fibonacci(0)
-        # │   │   └── return 0 [0.0000s]
-        # │   └── return 1 [0.0006s]
-        # ├── fibonacci(1)
-        # │   └── return 1 [0.0000s]
-        # └── return 2 [0.0008s]
+        >>> @watch(track_time=False)
+        ... def fibonacci(n):
+        ...     if n <= 1:
+        ...         return n
+        ...     return fibonacci(n - 1) + fibonacci(n - 2)
+        >>> fibonacci(3)
+        fibonacci(n=3)
+        ├── fibonacci(n=2)
+        │   ├── fibonacci(n=1)
+        │   │   └── return 1
+        │   ├── fibonacci(n=0)
+        │   │   └── return 0
+        │   └── return 1
+        ├── fibonacci(n=1)
+        │   └── return 1
+        └── return 2
+        2
     """
     if func is None:
         return functools.partial(
@@ -113,8 +109,6 @@ def watch(
             mask_args=mask_args, track_return=track_return, assert_return=assert_return,
             export_json=export_json, thread_safe=thread_safe,
         )
-
-    # ── Helpers ─────────────────────────────────────────────────
 
     mask_set = set(mask_args or ())
     try:
@@ -131,8 +125,6 @@ def watch(
         if truncate_len and len(s) > truncate_len:
             s = s[:truncate_len - 3] + "..."
         return s
-
-    # ── Trace entry / exit ──────────────────────────────────────
 
     def _format_arg(name, value):
         if name in mask_set:
@@ -168,15 +160,12 @@ def watch(
         assert_return=assert_return,
     )
 
-    # ── Variable state tracking (sys.settrace) ──────────────────
-
     def _make_var_tracer(depth, is_async=False):
         """Create a sys.settrace local tracer for variable state tracking."""
         var_prefix = continuation(depth + 1)
-        prev_locals = [None]  # None = first snapshot not yet captured
+        prev_locals = [None]
         target_code = func.__code__
 
-        # If track_vars is a list, only track those specific variable names
         var_filter = None
         if isinstance(track_vars, list):
             var_filter = set(track_vars)
@@ -210,8 +199,6 @@ def watch(
             return None
 
         return global_tracer
-
-    # ── Wrapper selection ───────────────────────────────────────
 
     if is_async:
         @functools.wraps(func)
@@ -286,12 +273,10 @@ def watch_class(cls=None, **kwargs):
     return cls
 
 
-# ── Context Manager ─────────────────────────────────────────────
-
 class watch_block:
     """
-    Context manager that traces an arbitrary block of code as a named node
-    in the call tree.
+    Trace a named block of code. The same block can be entered repeatedly
+    or shared across nested scopes, concurrent tasks and threads.
 
     Usage::
 
@@ -302,12 +287,16 @@ class watch_block:
     Args:
         name (str): The label for this block in the trace tree.
         track_time (bool): Append execution time. Default True.
-        truncate_len (int): Max repr length. Default 50.
-        export_path (str): Write trace to file instead of stdout.
+        truncate_len (int): Accepted for compatibility with watch. Blocks do
+            not format argument or return values.
+        export_path (str or Path): Append to a file and warn on write failure.
         capture_prints (bool): Capture print() calls inside the block.
-        track_memory (bool): Track memory allocation delta.
+        track_memory (bool): Measure the change in traced memory while keeping
+            an existing tracemalloc session running.
         logger (logging.Logger): Emit trace lines via a Python logger.
         log_level (int): Logging level (default DEBUG).
+        export_json (bool): Emit one JSON record per completed block.
+        thread_safe (bool): Buffer trace lines until the outer buffered scope exits.
     """
 
     def __init__(self, name, *, track_time=True, truncate_len=50,
@@ -323,14 +312,10 @@ class watch_block:
             buffered=thread_safe,
         )
 
-    # ── internal helpers ────────────────────────────────────────
-
     def _start(self):
         if _enabled:
             return Trace(self._options, self._name).__enter__()
         return None
-
-    # ── context protocol ────────────────────────────────────────
 
     def __enter__(self):
         entry = self._start()
@@ -342,4 +327,4 @@ class watch_block:
         _block_entries.set(previous)
         if entry is not None:
             entry.__exit__(exc_type, exc_val, exc_tb)
-        return False  # do not suppress exceptions
+        return False

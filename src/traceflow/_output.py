@@ -134,6 +134,7 @@ class Output:
                     stacklevel=2,
                 )
             except RuntimeWarning:
+                # A warnings-as-errors filter must not replace the application's result or exception.
                 pass
         else:
             self._warned = False

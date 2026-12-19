@@ -2,7 +2,6 @@ import asyncio
 import traceflow
 from traceflow import watch
 
-# ── 1. Recursive Call Tree ──────────────────────────────────────
 print("=" * 55)
 print("  1. RECURSIVE CALL TREE")
 print("=" * 55)
@@ -15,7 +14,6 @@ def fibonacci(n):
 
 fibonacci(3)
 
-# ── 2. Execution Time Tracking ──────────────────────────────────
 print("\n" + "=" * 55)
 print("  2. EXECUTION TIME TRACKING")
 print("=" * 55)
@@ -28,7 +26,6 @@ def slow_add(a, b):
 
 slow_add(10, 20)
 
-# ── 3. Argument & Return Truncation ────────────────────────────
 print("\n" + "=" * 55)
 print("  3. TRUNCATION (truncate_len=30)")
 print("=" * 55)
@@ -39,7 +36,6 @@ def process_large_data(data):
 
 process_large_data(list(range(50)))
 
-# ── 4. Exception Tracing ───────────────────────────────────────
 print("\n" + "=" * 55)
 print("  4. EXCEPTION TRACING")
 print("=" * 55)
@@ -55,9 +51,8 @@ def safe_math(x, y):
 try:
     safe_math(10, 0)
 except ZeroDivisionError:
-    pass  # Exception is traced in the tree
+    pass
 
-# ── 5. Max Depth Limiting ──────────────────────────────────────
 print("\n" + "=" * 55)
 print("  5. MAX DEPTH (max_depth=2)")
 print("=" * 55)
@@ -70,7 +65,6 @@ def deep_fib(n):
 
 deep_fib(4)
 
-# ── 6. Async Concurrency ──────────────────────────────────────
 print("\n" + "=" * 55)
 print("  6. ASYNC CONCURRENCY")
 print("=" * 55)
@@ -86,7 +80,6 @@ async def fetch_all():
 
 asyncio.run(fetch_all())
 
-# ── 7. File Export ─────────────────────────────────────────────
 print("\n" + "=" * 55)
 print("  7. FILE EXPORT (trace_output.txt)")
 print("=" * 55)
@@ -100,7 +93,6 @@ def exported_fib(n):
 exported_fib(3)
 print("  -> Trace written to trace_output.txt")
 
-# ── 8. Keyword Arguments ──────────────────────────────────────
 print("\n" + "=" * 55)
 print("  8. KEYWORD ARGUMENTS")
 print("=" * 55)
@@ -111,7 +103,6 @@ def greet(name, greeting="Hello", punctuation="!"):
 
 greet("Aarav", greeting="Hey", punctuation="!!")
 
-# ── 9. Global Enable / Disable ────────────────────────────────
 print("\n" + "=" * 55)
 print("  9. GLOBAL ENABLE / DISABLE")
 print("=" * 55)
@@ -132,7 +123,6 @@ traceflow.enable()
 print("\n  [traceflow re-enabled — trace visible again]")
 add(5, 6)
 
-# ── 10. Variable State Tracking ───────────────────────────────
 print("\n" + "=" * 55)
 print("  10. VARIABLE STATE TRACKING")
 print("=" * 55)
@@ -157,7 +147,6 @@ def sum_list(items):
 
 sum_list([10, 20, 30])
 
-# ── 11. Capture Prints ──────────────────────────────────────────
 print("\n" + "=" * 55)
 print("  11. CAPTURE PRINTS")
 print("=" * 55)
@@ -170,7 +159,6 @@ def process_data():
 
 process_data()
 
-# ── 12. Class-level Decorator ───────────────────────────────────
 print("\n" + "=" * 55)
 print("  12. CLASS-LEVEL DECORATOR")
 print("=" * 55)
@@ -191,7 +179,6 @@ class DataProcessor:
 processor = DataProcessor([1, 2, 3])
 processor.process()
 
-# ── 13. Memory Profiling ────────────────────────────────────────
 print("\n" + "=" * 55)
 print("  13. MEMORY PROFILING")
 print("=" * 55)
@@ -202,7 +189,6 @@ def memory_hog():
 
 memory_hog()
 
-# ── 14. Python Logging Integration ──────────────────────────────
 print("\n" + "=" * 55)
 print("  14. PYTHON LOGGING")
 print("=" * 55)
@@ -217,7 +203,6 @@ def compute_metrics(data):
 
 compute_metrics([10, 20, 30])
 
-# ── 15. Selective Variable Tracking ─────────────────────────────
 print("\n" + "=" * 55)
 print("  15. SELECTIVE VARIABLE TRACKING")
 print("=" * 55)
@@ -231,7 +216,6 @@ def compute_selective(a, b):
 
 compute_selective(5, 3)
 
-# ── 16. Context Manager (watch_block) ───────────────────────────
 print("\n" + "=" * 55)
 print("  16. CONTEXT MANAGER (watch_block)")
 print("=" * 55)
@@ -251,7 +235,6 @@ with watch_block("Print Test", capture_prints=True):
     print("Hello from inside a block!")
     print("Another line")
 
-# ── 17. Mask Arguments ──────────────────────────────────────────
 print("\n" + "=" * 55)
 print("  17. MASK ARGUMENTS")
 print("=" * 55)
@@ -262,7 +245,6 @@ def login(username, password, secret_key=None):
 
 login("aarav", "my_super_secret_pass", secret_key="123456")
 
-# ── 18. Track Return ────────────────────────────────────────────
 print("\n" + "=" * 55)
 print("  18. TRACK RETURN")
 print("=" * 55)
@@ -273,7 +255,6 @@ def generate_api_key():
 
 generate_api_key()
 
-# ── 19. Assert Return ───────────────────────────────────────────
 print("\n" + "=" * 55)
 print("  19. ASSERT RETURN")
 print("=" * 55)
@@ -285,7 +266,6 @@ def process_positive_only(val):
 process_positive_only(10)
 process_positive_only(-5)
 
-# ── 20. JSON Export ─────────────────────────────────────────────
 print("\n" + "=" * 55)
 print("  20. JSON EXPORT")
 print("=" * 55)
@@ -302,7 +282,6 @@ try:
 except ValueError:
     pass
 
-# ── 21. Multi-Threading Support ─────────────────────────────────
 print("\n" + "=" * 55)
 print("  21. MULTI-THREADING (thread_safe=True)")
 print("=" * 55)
@@ -319,7 +298,6 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
     futures = [executor.submit(threaded_worker, i) for i in range(3)]
     concurrent.futures.wait(futures)
 
-# ── 22. Async Variable Tracking ─────────────────────────────────
 print("\n" + "=" * 55)
 print("  22. ASYNC VARIABLE TRACKING")
 print("=" * 55)

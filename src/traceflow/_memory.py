@@ -12,6 +12,7 @@ _owned = False
 def _release() -> None:
     global _users, _owned
     _users -= 1
+    # Overlapping measurements can finish in any order. The last one releases our session.
     if _users == 0 and _owned:
         _owned = False
         tracemalloc.stop()
