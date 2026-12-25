@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>TraceFlow · Why</title>
+<style>
+:root{color-scheme:light dark;--paper:#f7f8fa;--card:#fff;--ink:#162331;--muted:#526170;--line:#d9e0e6;--ok:#006852;--accent:#3049ab;--wash:#eef2ff;--warn:#884019;--mono:ui-monospace,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0 auto;padding:0 24px 48px;max-width:1020px;background:var(--paper);color:var(--ink);font:16px/1.55 system-ui,sans-serif;overflow-wrap:anywhere}
+header,footer,.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding:19px 0;margin-bottom:34px}
+header strong{letter-spacing:-.04em;font-size:20px}
+small,footer,.muted{font-size:14px;color:var(--muted)}
+h1,h2,p{margin:0 0 10px}
+h1{font-size:clamp(25px,5vw,40px);line-height:1.18;letter-spacing:-.04em}
+h2{font-size:18px;letter-spacing:-.02em}
+code,.mono{font:14px/1.65 var(--mono);white-space:pre-wrap}
+#verdict{color:var(--warn);font-weight:650;font-size:15px;padding-bottom:10px}
+#verdict.ok{color:var(--ok)}
+section{margin-top:24px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:22px}
+button{background:var(--card);color:var(--ink);font:inherit;cursor:pointer;border-radius:7px;padding:7px 12px;border:1px solid var(--line);text-align:left;overflow-wrap:anywhere}
+button:hover,button[aria-pressed=true]{background:var(--wash);color:var(--accent);border-color:var(--accent)}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#options,#resources{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
+#candidates,#detail,#copy{font-size:14px}
+#timeline{border-left:2px solid var(--line);margin:20px 0 0 5px;padding:0 0 0 22px;list-style:none}
+#timeline li{position:relative;padding-bottom:21px}
+#timeline li:before{position:absolute;top:6px;left:-29px;content:"";width:12px;height:12px;background:var(--accent);border:2px solid var(--card);box-sizing:border-box;border-radius:50%}
+#timeline li:last-child:before{background:var(--warn)}
+#timeline span, #timeline strong{display:block}
+#hint{background:var(--wash);padding:14px 16px;border-radius:6px}
+#command{display:block;margin:8px 0 0}
+#replay{margin-top:20px;border-top:1px solid var(--line);padding-top:15px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+td,th{text-align:left;vertical-align:top;padding:10px 8px 10px 0;border-bottom:1px solid var(--line)}
+td:last-child{font-weight:600}
+footer{margin-top:24px}
+[hidden]{display:none!important}
+@media(prefers-color-scheme:dark){:root{--paper:#111820;--card:#19232f;--ink:#e7eef8;--muted:#aabbca;--line:#384859;--ok:#75e0be;--accent:#a6bbff;--wash:#212f4c;--warn:#ffb286}}
+@media(max-width:540px){body{padding:0 14px 30px}section{padding:15px}button{max-width:100%}tr{display:grid;grid-template-columns:1fr}td{border:0;padding:0 0 6px}tr{border-bottom:1px solid var(--line);padding:8px 0}thead{display:none}}
+@media print{button[aria-pressed=false],#copy{display:none}section{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header><strong>TraceFlow / Why</strong><small>Local pytest report</small></header>
+<main>
+<noscript>Enable JavaScript to explore this report, or read the JSON file alongside it.</noscript>
+<div id="verdict"></div>
+<h1 id="title"></h1>
+<p class="mono" id="failed"></p>
+<p id="meaning"></p>
+<section id="evidence" hidden>
+<h2 id="heading">Earlier tests</h2>
+<div id="options" role="group" aria-label="Earlier tests"></div>
+<div id="detail" aria-live="polite">
+<div class="muted">Changes still present after teardown</div>
+<div id="resources" role="group" aria-label="Changed resources"></div>
+<ol id="timeline"></ol>
+<div id="hint"></div>
+<div id="replay">
+<div class="bar"><strong>Reproduce from the project root</strong><button id="copy">Copy command</button></div>
+<small>Use disposable test data. Running tests can repeat side effects.</small>
+<code id="command"></code>
+</div>
+</div>
+</section>
+<section>
+<h2>Verification</h2>
+<p id="checksNote" class="muted"></p>
+<table id="checks" hidden><thead><tr><th>Order</th><th>Earlier test</th><th>Outcome</th></tr></thead><tbody id="rows"></tbody></table>
+</section>
+<section>
+<h2>Coverage</h2>
+<p id="capture"></p>
+<div class="muted" id="limits"></div>
+</section>
+</main>
+<footer><span>TraceFlow · Works offline</span><span>Review file names and resource names before sharing.</span></footer>
+<script type="application/json" id="data">{{data}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("data").textContent);
+const title = s => s.charAt(0).toUpperCase() + s.slice(1);
+const put = (id, s) => { $(id).textContent = s; };
+const loc = site => site && site.file ? site.file + ":" + site.line : "Site unavailable";
+const node = (tag, value, cls) => {
+  const el = document.createElement(tag);
+  el.textContent = value;
+  if(cls) el.className = cls;
+  return el;
+};
+const label = test => test.name + (test.parameterized ? " [" + test.id + "]" : "");
+const why = {
+  "order reproduced":"The failing test passed alone, failed at the same site after the earlier test, and passed in reverse order. These checks isolate a pair. They cannot prove which state change caused the failure.",
+  "observed":"The failing test accessed state changed by an earlier test. A read alone does not prove a dependency.",
+  "fails alone":"The same failure occurred in a fresh process with only this test selected. Start with the failure site.",
+  "unconfirmed":"No pair was confirmed. Earlier changes can be unrelated to this failure."
+};
+put("verdict", title(data.verdict));
+if(data.verdict === "order reproduced") $("verdict").className = "ok";
+put("title", data.test.name.split("::").pop());
+put("failed", label(data.test) + " · " + (data.failure.exception || "Failure") + " · " + loc(data.failure.site) + " · " + data.failure.phase);
+put("meaning", why[data.verdict]);
+function choose(id, items, name, show) {
+  const group = $(id);
+  group.replaceChildren();
+  items.forEach((item,i) => {
+    const button = node("button", name(item), "mono");
+    button.onclick = () => {
+      for(const b of group.children) b.setAttribute("aria-pressed", String(b === button));
+      show(item);
+    };
+    group.append(button);
+    if(i === 0) button.click();
+    else button.setAttribute("aria-pressed","false");
+  });
+}
+function step(name, detail, meta) {
+  const li = node("li","");
+  li.append(node("strong", name),node("span",detail,"mono"),node("span",meta,"muted"));
+  $("timeline").append(li);
+}
+function eventMeta(event) {
+  if(!event || !event.phase) return "Detected at a test boundary";
+  return title(event.phase) + (event.fixture ? " · " + event.fixture.name + " (" + event.fixture.scope + " fixture)" : "");
+}
+function showCandidate(c) {
+  choose("resources", c.changes, r => r.name, r => {
+    $("timeline").replaceChildren();
+    const kinds = {env:"environment variable",global:"module variable",class:"class attribute",process:"process state",cache:"cache",mock:"mock"};
+    step("Test " + c.test.order + " " + c.test.outcome + " · " + kinds[r.kind] + " " + r.action, label(c.test),
+         (r.write.site ? loc(r.write.site) + " · " : "") + eventMeta(r.write));
+    if(r.read) step("Later access", loc(r.read.site),eventMeta(r.read));
+    else step("Access unknown","No read recorded for this resource.","Consider this a lead only.");
+    step("Test " + data.test.order + " · failure",loc(data.failure.site),title(data.failure.phase));
+    put("hint","Try this if the change was unintended. " + r.suggestion);
+  });
+  put("copy", "Copy command");
+  $("copy").hidden = !c.command;
+  put("command", c.command || "Select the two tests in your editor. Their full IDs were omitted to avoid exposing parameters or unsafe shell syntax.");
+}
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("command").textContent); put("copy","Copied"); }
+  catch (_) {
+    const range = document.createRange();
+    range.selectNodeContents($("command"));
+    const sel = window.getSelection();
+    sel.removeAllRanges(); sel.addRange(range);
+    put("copy","Selected for copying");
+  }
+};
+if(data.candidates.length) {
+  $("evidence").hidden = false;
+  put("heading",data.verdict === "order reproduced" ? "Reproducing pair" : "Earlier state changes");
+  choose("options", data.candidates, c => label(c.test), showCandidate);
+}
+const orders = {alone:"Failing test alone",pair:"Earlier → failing",reverse:"Failing → earlier"};
+if(data.checks.length) {
+  $("checks").hidden = false;
+  put("checksNote","Each attempted order starts in a new Python process. Files and external services can persist between runs.");
+  for(const check of data.checks){
+    const row = node("tr","");
+    const earlier = node("td",check.name || "—","mono");
+    if(check.earlier) earlier.title = check.earlier;
+    row.append(node("td",orders[check.order]),earlier,node("td",check.result));
+    $("rows").append(row);
+  }
+} else put("checksNote",data.candidates.length ? "No reruns recorded. To check this pair, add --traceflow-verify in a disposable test environment." : "No eligible earlier change to verify.");
+put("capture",data.capture === "boundaries" ? "Test boundaries only. Individual read and write locations are unavailable." : "Test boundaries and selected local events. Only supported access sites on the test thread are recorded.");
+put("limits","State tracking is shallow. External services, files and arbitrary object internals are outside its scope." + (data.limits.length ? " Recording limits reached — " + data.limits.join(", ") + "." : ""));
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""Opt-in call-phase reports for pytest."""
+"""Opt-in pytest reports and test-order diagnostics."""
 
 import hashlib
 import itertools
@@ -19,8 +19,8 @@ def _positive(value):
 def pytest_addoption(parser):
     group = parser.getgroup("traceflow")
     group.addoption(
-        "--traceflow", choices=("failed", "all"), nargs="?", const="failed",
-        help="Save TraceFlow reports for failing tests or all executed tests",
+        "--traceflow", choices=("failed", "all", "why"), nargs="?", const="failed",
+        help="Trace test bodies (failed, all) or investigate order dependencies (why)",
     )
     group.addoption(
         "--traceflow-dir", default=".traceflow", metavar="DIR",
@@ -30,13 +30,48 @@ def pytest_addoption(parser):
         "--traceflow-max-calls", type=_positive, default=10000, metavar="N",
         help="Record up to N calls per test (default: 10000)",
     )
+    group.addoption(
+        "--traceflow-verify", action="store_true",
+        help="With why, rerun selected tests in fresh interpreters. Tests can have side effects.",
+    )
+    group.addoption(
+        "--traceflow-max-replays", type=_positive, default=None, metavar="N",
+        help="Maximum fresh pytest processes per session (default: 9)",
+    )
+    group.addoption(
+        "--traceflow-timeout", type=_positive, default=None, metavar="SECONDS",
+        help="Timeout per verification process (default: 30 seconds)",
+    )
+    group.addoption(
+        "--traceflow-github", action="store_true",
+        help="With why, add GitHub Actions annotations and a job summary",
+    )
+    group.addoption(
+        "--traceflow-module", action="append", metavar="NAME", default=[],
+        help="With why, limit global state tracking to this module or package (repeatable)",
+    )
+    group.addoption(
+        "--traceflow-env", action="append", metavar="KEY", default=[],
+        help="With why, limit environment tracking to this name (repeatable)",
+    )
 
 
 def pytest_configure(config):
-    if config.getoption("traceflow"):
+    mode = config.getoption("traceflow")
+    why_options = ("verify", "github", "module", "env", "max_replays", "timeout")
+    if mode != "why" and any(config.getoption("traceflow_" + key) for key in why_options):
+        raise pytest.UsageError("TraceFlow order diagnostics require --traceflow=why")
+    if mode:
         if not hasattr(pytest, "StashKey"):
             raise pytest.UsageError("TraceFlow reports require pytest 7 or later")
-        config.pluginmanager.register(_Reports(config), "traceflow-reports")
+        if mode == "why":
+            from ._why.plugin import Why
+            if config.getoption("traceflow_verify") and (
+                    getattr(config.option, "numprocesses", None) or hasattr(config, "workerinput")):
+                raise pytest.UsageError("TraceFlow verification needs a single worker. Use -n0.")
+            config.pluginmanager.register(Why(config), "traceflow-why")
+        else:
+            config.pluginmanager.register(_Reports(config), "traceflow-reports")
 
 
 def _save(directory, item, recording):

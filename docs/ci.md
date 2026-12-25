@@ -1,4 +1,49 @@
-# Compare two revisions in CI
+# TraceFlow in CI
+
+## Investigate a test order failure
+
+This example runs the suite once. A failure still fails the job.
+`--traceflow-github` writes a
+[workflow annotation and job summary](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands).
+The separate [artifact step](https://github.com/actions/upload-artifact)
+makes the offline reports downloadable. Remove that step if test names,
+resource names or project paths should stay on the runner.
+
+```yaml
+name: Investigate pytest failures
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install . "traceflow-py[pytest]==2.0.0"
+      - run: python -m pytest --traceflow=why --traceflow-github --traceflow-dir why-reports
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: pytest-why
+          path: |
+            why-reports/why-*.html
+            why-reports/why-*.json
+          if-no-files-found: ignore
+          retention-days: 5
+```
+
+Install your project's test dependencies as usual. Only enable
+`--traceflow-verify` when the runner and test data are disposable and tests
+are safe to repeat. Start with `--traceflow-max-replays 3 --traceflow-timeout 30`
+to cap the extra work. Use a single worker. See the
+[Why guide](why.md) for evidence levels and limitations.
+
+## Compare two revisions in CI
 
 Pick a short, deterministic workload that runs on both revisions. Use the same input,
 Python version, tracing options and dependency versions. A call count is usually a
@@ -30,7 +75,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python -m pip install traceflow-py==1.10.0
+      - run: python -m pip install traceflow-py==2.0.0
       - run: traceflow --root . --json ../before.json examples/orders.py
         working-directory: base
       - run: traceflow --root . --json ../after.json examples/orders.py

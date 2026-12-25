@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.7", "3.12", "3.15"]
+        python: ["3.7", "3.10", "3.12", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,9 +36,46 @@ jobs:
           test "$status" = 1
       - run: traceflow --demo --html checkout.html --summary
 
+  why:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [accessify, config-better, python-httpproblem, base10, engfmt]
+    env:
+      PROJECT: ${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+      - run: python -m pip install . pytest==9.2.0 six==1.17.0
+      - id: subject
+        name: Read the pinned upstream revision
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          case = json.loads(Path("benchmarks/why/cases.json").read_text())[os.environ["PROJECT"]]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("repo=" + case["repo"], file=output)
+              print("revision=" + case["commit"], file=output)
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.subject.outputs.repo }}
+          ref: ${{ steps.subject.outputs.revision }}
+          path: subjects/${{ matrix.project }}
+          persist-credentials: false
+      - name: Compare baseline, pair, intervening tests and unrelated failures
+        run: python benchmarks/why/validate.py subjects --project "$PROJECT"
+
   release:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-    needs: test
+    needs: [test, why]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -56,10 +93,20 @@ jobs:
       - run: test "v$(python -c 'import traceflow; print(traceflow.__version__)')" = "$GITHUB_REF_NAME"
       - run: python -m unittest discover -s tests
       - run: traceflow --demo --html checkout.html
+      - name: Verify the shipping example and save its report
+        run: |
+          status=0
+          python -m pytest -q --traceflow=why --traceflow-verify --traceflow-github \
+            examples/shipping/promotion.py::test_launch_day examples/shipping/checkout.py || status=$?
+          test "$status" = 1
+          grep -q '"verdict": "order reproduced"' .traceflow/why-*.json
+          cp .traceflow/why-*.html why.html
+          python -m pytest -q --traceflow=why \
+            examples/shipping/promotion.py::test_with_cleanup examples/shipping/checkout.py
       - name: Publish GitHub release with a sample report
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           awk '/^## / { if (++n > 1) exit; next } n == 1 { print }' CHANGELOG.md > notes.md
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "TraceFlow $GITHUB_REF_NAME" \
-            --notes-file notes.md dist/*.whl dist/*.tar.gz checkout.html
+            --notes-file notes.md dist/*.whl dist/*.tar.gz checkout.html why.html

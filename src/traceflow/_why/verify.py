@@ -1,0 +1,97 @@
+"""Bounded replays in fresh Python processes. The original pytest result is final."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _classify(data, failure):
+    outcomes = []
+    for result in data["results"]:
+        phases = result["phases"]
+        if result.get("ambiguous") or "skipped" in phases.values():
+            return "inconclusive"
+        if phases == {"setup": "passed", "call": "passed", "teardown": "passed"}:
+            outcomes.append("passed")
+        elif result["failures"] == [failure] and failure["site"] and failure["exception"]:
+            outcomes.append("same failure")
+        else:
+            outcomes.append("different failure")
+    if (data["exit"] == 0) != all(o == "passed" for o in outcomes):
+        return "inconclusive"
+    return " → ".join(outcomes)
+
+
+class Verifier:
+    def __init__(self, config):
+        self.remaining = config.getoption("traceflow_max_replays") or 9
+        self.timeout = config.getoption("traceflow_timeout") or 30
+        self.cwd = str(config.invocation_params.dir)
+        self.root = str(config.rootpath)
+        self.ini = str(config.inipath) if config.inipath else None
+        self.cut = config.getoption("confcutdir", default=None)
+        # Keep the launch environment in memory only. Leaks in the parent must
+        # not follow the failing test into the clean control process.
+        self.env = os.environ.copy()
+        for key in ("PYTEST_ADDOPTS", "PYTEST_CURRENT_TEST", "GITHUB_STEP_SUMMARY",
+                    "GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE"):
+            self.env.pop(key, None)
+
+    def _run(self, failure, *tests):
+        if not self.remaining:
+            return "budget exhausted"
+        self.remaining -= 1
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp, "result.json")
+                request = {
+                    "root": self.root, "ini": self.ini, "cut": str(self.cut) if self.cut else None,
+                    "nodes": [test.nodeid for test in tests], "output": str(output),
+                }
+                process = subprocess.run(
+                    [sys.executable, "-B", "-m", "traceflow._why.runner"],
+                    check=False, input=json.dumps(request).encode("ascii"), stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, cwd=self.cwd, env=self.env, timeout=self.timeout,
+                )
+                if process.returncode or not output.exists() or output.stat().st_size > 65536:
+                    return "inconclusive"
+                data = json.loads(output.read_text(encoding="utf-8"))
+                if len(data["results"]) == len(tests):
+                    return _classify(data, failure)
+        except subprocess.TimeoutExpired:
+            return "timed out"
+        except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+            pass
+        return "inconclusive"
+
+    def verify(self, failed, failure, suspects, report):
+        checks = report["checks"]
+        if not suspects:
+            return
+        alone = self._run(failure, failed)
+        checks.append({"order": "alone", "result": alone})
+        if alone == "same failure":
+            report["verdict"] = "fails alone"
+            report["candidates"] = []
+            return
+        if alone != "passed":
+            report["verdict"] = "unconfirmed"
+            return
+        for earlier, candidate in zip(suspects, report["candidates"]):
+            label = {"earlier": earlier.public["id"], "name": earlier.public["name"]}
+            pair = self._run(failure, earlier, failed)
+            checks.append(dict(label, order="pair", result=pair))
+            if pair == "budget exhausted":
+                break
+            if pair != "passed → same failure":
+                continue
+            reverse = self._run(failure, failed, earlier)
+            checks.append(dict(label, order="reverse", result=reverse))
+            if reverse == "passed → passed":
+                report["verdict"] = "order reproduced"
+                report["candidates"] = [candidate]
+                return
+        report["verdict"] = "unconfirmed"

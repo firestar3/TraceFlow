@@ -1,5 +1,8 @@
 include CHANGELOG.md
 include docs/decorators.md
 include docs/ci.md
+include docs/why.md
 include examples/orders.py
+recursive-include examples/shipping *.py
+recursive-include benchmarks/why *.py *.md *.json
 recursive-include tests *.py

@@ -1,0 +1,57 @@
+{
+  "accessify": {
+    "repo": "dmytrostriletskyi/accessify",
+    "commit": "6b7cf8657ffe18cd6a43c6cfb73b071084f0331e",
+    "earlier": "tests/disabling/test_disable.py::test_disabling_accessify",
+    "affected": [
+      "tests/interfaces/test_implements.py::test_implements_no_implementation_deleter",
+      "tests/interfaces/test_implements.py::test_implements_no_implementation_instance_method",
+      "tests/interfaces/test_implements.py::test_implements_not_cls_convention",
+      "tests/interfaces/test_implements.py::test_not_implements_protected_access"
+    ]
+  },
+  "config-better": {
+    "repo": "kade-robertson/config-better",
+    "commit": "c14638da3fe95a669a04db2602e1f6ea15591c36",
+    "earlier": "tests/test___init__.py::TestXDG::test_xdg_cache",
+    "affected": [
+      "tests/test___init__.py::TestLinuxNoXDG::test_noxdg_cache",
+      "tests/test___init__.py::TestLinuxNoXDG::test_noxdg_config",
+      "tests/test___init__.py::TestLinuxNoXDG::test_noxdg_data",
+      "tests/test___init__.py::TestMacForceUnix::test_noxdg_config"
+    ]
+  },
+  "python-httpproblem": {
+    "repo": "cbornet/python-httpproblem",
+    "commit": "0b08139277e9cba02339eeb0996c0910d047274a",
+    "earlier": "tests/test_problem.py::test_set_serialize_function",
+    "affected": [
+      "tests/test_problem.py::test_exception_to_http_response",
+      "tests/test_problem.py::test_exception_to_http_response_with_global_traceback",
+      "tests/test_problem.py::test_exception_to_http_response_with_traceback_param",
+      "tests/test_problem.py::test_problem_http_response[1000-test_title-test_detail-test_type-test_instance-headers0-kwargs0-expected_body0-expected_headers0]"
+    ]
+  },
+  "base10": {
+    "repo": "mattdavis90/base10",
+    "commit": "93577e85215e4cd7f02a504ff6a23501d56a1748",
+    "earlier": "base10/test/test_helpers.py::TestMetricHelper::test_metric_helper_kwargs",
+    "affected": [
+      "base10/test/test_helpers.py::TestMetricHelper::test_metric_helper_fields_exception",
+      "base10/test/test_helpers.py::TestMetricHelper::test_metric_helper_handles_time_field",
+      "base10/test/test_helpers.py::TestMetricHelper::test_metric_helper_metadata_exception",
+      "base10/test/test_helpers.py::TestMetricHelper::test_metric_helper_name_exception"
+    ]
+  },
+  "engfmt": {
+    "repo": "kenkundert/engfmt",
+    "commit": "b908ef69aa7941e561019e24f969703f3234753b",
+    "earlier": "test_quantity.py::test_number_recognition",
+    "affected": [
+      "test_constants.py::test_constants",
+      "test_format.py::test_format",
+      "test_misc.py::test_misc",
+      "test_namespace.py::test_namespace"
+    ]
+  }
+}

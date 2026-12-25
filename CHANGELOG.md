@@ -1,5 +1,40 @@
 # TraceFlow releases
 
+## 2.0.0 · December 25, 2026
+
+**Which earlier test changed the result?** Run the suite with TraceFlow Why
+to follow state across pytest fixtures, test bodies and teardown.
+
+```bash
+python -m pip install --upgrade "traceflow-py[pytest]==2.0.0"
+python -m pytest --traceflow=why
+```
+
+- Follow changes across tests, including earlier passing tests in other files.
+- Inspect environment settings, process state, module and class attributes,
+  shallow containers, cache sizes and active mocks. CPython 3.12+ can add
+  selected read and write locations without replacing a debugger or profiler.
+- Add `--traceflow-verify` to check the failing test alone, the candidate pair
+  and the reverse order. **Use disposable test data.** This runs tests again
+  and can repeat side effects. Recording alone does not replay anything.
+- Open the offline HTML timeline or read the matching JSON. Test parameters,
+  setting values and exception messages are excluded from these reports.
+- Add `--traceflow-github` for GitHub Actions notices and a job summary.
+- See cleanup advice for the resource you select, including fixture scope,
+  restoring settings, clearing caches and stopping patches.
+
+Why is off by default. Verification has a session-wide process budget and
+per-process timeout. Existing decorator APIs, script tracing, Trace Diff,
+`--traceflow=failed` and `--traceflow=all` remain available. The package
+still supports Python 3.7+ and has no required runtime dependencies.
+
+The [regression suite](https://github.com/firestar3/TraceFlow/tree/v2.0.0/benchmarks/why)
+uses 20 affected tests from five pinned projects, five distinct earlier tests
+and 20 separate synthetic controls. See the
+[Why guide](https://github.com/firestar3/TraceFlow/blob/v2.0.0/docs/why.md)
+for a runnable failure and fix. Download `why.html` from the release assets
+to explore the example offline.
+
 ## 1.10.0 · December 19, 2026
 
 Find repeated calls between two runs, catch regressions in CI and inspect a failing

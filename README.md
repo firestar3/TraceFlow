@@ -4,10 +4,50 @@
 [![Downloads](https://api.pepy.tech/badge/traceflow-py)](https://pepy.tech/projects/traceflow-py)
 [![Tests](https://github.com/firestar3/TraceFlow/actions/workflows/test.yml/badge.svg)](https://github.com/firestar3/TraceFlow/actions/workflows/test.yml)
 
-**Find out which Python call got slower or ran more often.** TraceFlow records a script
-without code changes, compares two runs and saves interactive HTML reports that work offline.
-You can also capture the call tree of a failing pytest test on its first run.
+**Which passing test broke your failing test?** TraceFlow 2.0 follows shared state
+across pytest tests and checks whether a short sequence reproduces the failure.
+The report opens offline and shows where to start debugging.
+
+You can still [compare performance between two runs](#catch-a-regression-before-merging),
+[capture a failing test's call tree](#trace-a-failing-pytest-test) and
+[trace a script without editing it](#trace-your-own-project).
 The CLI and decorators use only the Python standard library.
+
+## Find a test order dependency
+
+Run your usual test selection, including earlier passing tests.
+
+```bash
+python -m pip install --upgrade "traceflow-py[pytest]"
+python -m pytest --traceflow=why
+```
+
+Why records changes that survive teardown. For each failure, open the HTML
+report in `.traceflow/` to inspect earlier state changes, available source
+locations and cleanup suggestions. The matching JSON file is ready for CI.
+Recording is opt-in and keeps pytest's original exit status.
+
+**Only where tests are safe to repeat**, add `--traceflow-verify`. This runs
+selected tests again in fresh processes. Files, databases and services can
+still be affected. In the [shipping example](https://github.com/firestar3/TraceFlow/tree/main/examples/shipping),
+a promotion fixture leaves free delivery enabled.
+
+```text
+TraceFlow Why · order reproduced · examples/shipping/checkout.py::test_standard_delivery
+  Earlier  examples/shipping/promotion.py::test_launch_day
+  Change   TF_DEMO_PROMO (added)
+  Write    examples/shipping/promotion.py:11 · setup · launch_promo (function fixture)
+  Read     examples/shipping/pricing.py:7 · call
+```
+
+The checkout test passed alone, failed at the same site after the promotion test,
+and passed in reverse order. Switching to `monkeypatch.setenv` restores the setting
+and both tests pass. Source-level events depend on CPython 3.12+ and available
+monitoring slots. Earlier versions can compare state and verify the pair.
+
+[Try the example and its fix](https://github.com/firestar3/TraceFlow/blob/main/docs/why.md)
+· [Download the sample report](https://github.com/firestar3/TraceFlow/releases/download/v2.0.0/why.html)
+· [See the 20-case benchmark](https://github.com/firestar3/TraceFlow/tree/main/benchmarks/why)
 
 ## Try the demo
 
@@ -16,7 +56,8 @@ python -m pip install --upgrade traceflow-py
 python -m traceflow --demo --html checkout.html
 ```
 
-Trace comparisons and pytest reports require **1.10.0 or later**.
+Trace comparisons and pytest call reports require **1.10.0 or later**.
+Order diagnostics require **2.0.0 or later**.
 Run `python -m traceflow --version` to check your install.
 
 Open `checkout.html` in your browser. Search for `KeyError` to find a cache miss.
@@ -74,7 +115,7 @@ and saves HTML and JSON in `.traceflow/` only for failures. Use `--traceflow=all
 to include passing tests, `--traceflow-dir reports` to change the directory, or
 `--traceflow-max-calls 20000` for longer tests.
 
-Tracing is off by default. Setup, teardown, skips and expected failures are excluded.
+Call tracing is off by default. These two modes exclude setup, teardown, skips and expected failures.
 TraceFlow skips tests that already have a trace hook, for example from a debugger.
 It preserves the test outcome if it cannot write a report.
 

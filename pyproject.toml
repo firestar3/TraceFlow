@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "traceflow-py"
-version = "1.10.0"
-description = "Trace Python scripts, compare call counts and timings in CI, and inspect failing pytest tests with offline HTML reports."
+version = "2.0.0"
+description = "Investigate pytest order failures, trace Python calls and compare performance in CI with offline HTML reports."
 readme = "README.md"
 license = { text = "MIT License" }
 requires-python = ">=3.7"
@@ -26,6 +26,7 @@ keywords = [
     "html-report",
     "pytest",
     "performance-regression",
+    "flaky-tests",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -66,3 +67,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 traceflow = ["_report.html"]
+"traceflow._why" = ["report.html"]
