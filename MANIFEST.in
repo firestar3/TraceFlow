@@ -2,7 +2,11 @@ include CHANGELOG.md
 include docs/decorators.md
 include docs/ci.md
 include docs/why.md
+include docs/profiling.md
+include docs/tool-comparison.md
+include examples/cart_order.py
 include examples/orders.py
 recursive-include examples/shipping *.py
 recursive-include benchmarks/why *.py *.md *.json
+recursive-include benchmarks/profiling *.py *.md
 recursive-include tests *.py

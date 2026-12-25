@@ -7,6 +7,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .model import command
+from .order import reduce_order
+
 
 def _classify(data, failure):
     outcomes = []
@@ -33,6 +36,7 @@ class Verifier:
         self.root = str(config.rootpath)
         self.ini = str(config.inipath) if config.inipath else None
         self.cut = config.getoption("confcutdir", default=None)
+        self.randomly = []
         # Keep the launch environment in memory only. Leaks in the parent must
         # not follow the failing test into the clean control process.
         self.env = os.environ.copy()
@@ -50,6 +54,7 @@ class Verifier:
                 request = {
                     "root": self.root, "ini": self.ini, "cut": str(self.cut) if self.cut else None,
                     "nodes": [test.nodeid for test in tests], "output": str(output),
+                    "randomly": self.randomly,
                 }
                 process = subprocess.run(
                     [sys.executable, "-B", "-m", "traceflow._why.runner"],
@@ -67,9 +72,9 @@ class Verifier:
             pass
         return "inconclusive"
 
-    def verify(self, failed, failure, suspects, report):
+    def verify(self, failed, failure, suspects, report, prefix=None):
         checks = report["checks"]
-        if not suspects:
+        if not suspects and prefix is None:
             return
         alone = self._run(failure, failed)
         checks.append({"order": "alone", "result": alone})
@@ -80,9 +85,11 @@ class Verifier:
         if alone != "passed":
             report["verdict"] = "unconfirmed"
             return
+        tried = {}
         for earlier, candidate in zip(suspects, report["candidates"]):
             label = {"earlier": earlier.public["id"], "name": earlier.public["name"]}
             pair = self._run(failure, earlier, failed)
+            tried[(earlier.nodeid,)] = pair
             checks.append(dict(label, order="pair", result=pair))
             if pair == "budget exhausted":
                 break
@@ -94,4 +101,46 @@ class Verifier:
                 report["verdict"] = "order reproduced"
                 report["candidates"] = [candidate]
                 return
+            # A failed control disqualifies this pair, including during reduction.
+            tried[(earlier.nodeid,)] = "inconclusive"
         report["verdict"] = "unconfirmed"
+        if prefix:
+            self._search(failed, failure, prefix, tried, report)
+
+    def _search(self, failed, failure, prefix, tried, report):
+        checks = report["checks"]
+
+        def check(tests, order):
+            nodes = tests + (failed,) if order != "target first" else (failed,) + tests
+            result = self._run(failure, *nodes)
+            checks.append({"order": order, "positions": [t.public["order"] for t in tests],
+                           "result": result})
+            return result
+
+        def reproduces(tests):
+            key = tuple(t.nodeid for t in tests)
+            if key not in tried:
+                # Always leave room for the target-first control.
+                if self.remaining < 2:
+                    report["limits"].append("replay budget")
+                    return None
+                tried[key] = check(tests, "prefix" if tests == prefix else "subset")
+            result = tried[key]
+            if result in ("timed out", "budget exhausted"):
+                report["limits"].append("search " + result)
+                return None
+            return result == "passed → " * len(tests) + "same failure"
+
+        if not reproduces(prefix):
+            return
+        best = reduce_order(prefix, reproduces)
+        if check(best, "target first") != "passed → " * len(best) + "passed":
+            return
+        report["verdict"] = "sequence reproduced"
+        report["sequence"] = {
+            "tests": [test.public for test in best],
+            "searched": len(prefix),
+            "command": command(*best, failed, options=self.randomly),
+        }
+        ids = {test.public["id"] for test in best}
+        report["candidates"] = [c for c in report["candidates"] if c["test"]["id"] in ids]

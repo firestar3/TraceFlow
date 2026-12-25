@@ -59,12 +59,14 @@ class Test:
         })
 
 
-def command(earlier, failed):
-    # Only offer a pasteable command when neither ID needs shell quoting.
-    nodes = [earlier.nodeid, failed.nodeid]
-    if all(t.public.get("file") for t in (earlier, failed)) and all(
+def command(*tests, options=()):
+    # Only offer a pasteable command for IDs that need no shell quoting.
+    nodes = [test.nodeid for test in tests]
+    if all(t.public.get("file") for t in tests) and all(
             re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./:-]*", n) for n in nodes):
-        return "python -m pytest " + " ".join(nodes)
+        text = "python -m pytest " + " ".join([*options, *nodes])
+        if len(text) <= 4096:
+            return text
     return None
 
 

@@ -337,6 +337,88 @@ class WhyTests(unittest.TestCase):
         self.assertEqual(report["failure"]["phase"], "teardown")
         self.assertEqual(report["verdict"], "order reproduced")
 
+    def test_bisect_reduces_hidden_state_to_two_tests_and_checks_control(self):
+        self.write("""
+            from types import SimpleNamespace
+            import pytest
+            cart = SimpleNamespace(active=False, free=False)
+            @pytest.mark.parametrize("key", [pytest.param("private", id="private/id")])
+            def test_start(key):
+                cart.active = True
+            def test_unrelated():
+                pass
+            def test_apply():
+                cart.free = cart.active
+            def test_home():
+                pass
+            def test_checkout():
+                assert not cart.free, 'private-message'
+        """)
+        output = self.run_tests("--traceflow-bisect", "--traceflow-verify", "--traceflow-github",
+                                "--traceflow-max-replays=14")
+        report, = self.reports()
+        self.assertIn("sequence reproduced", output)
+        self.assertEqual(report["verdict"], "sequence reproduced")
+        self.assertEqual(report["candidates"], [])
+        sequence = report["sequence"]
+        self.assertEqual(sequence["searched"], 4)
+        self.assertEqual([t["order"] for t in sequence["tests"]], [1, 3])
+        self.assertIsNone(sequence["command"])
+        self.assertEqual(report["checks"][-1], {"order": "target first", "positions": [1, 3],
+                                                 "result": "passed → passed → passed"})
+        self.assertTrue(any(c.get("positions") == [1, 3] and c["result"] == "passed → passed → same failure"
+                            for c in report["checks"]))
+        self.assertIn("test_apply", self.summary.read_text(encoding="utf-8"))
+        for path in [self.summary, *self.directory.iterdir()]:
+            self.assertNotIn("private", path.read_text(encoding="utf-8"))
+
+    def test_bisect_requires_explicit_replays_and_reserves_target_first(self):
+        self.write("""
+            from types import SimpleNamespace
+            settings = SimpleNamespace(tax=0)
+            def test_one():
+                settings.tax = 5
+            def test_unrelated():
+                pass
+            def test_target():
+                assert not settings.tax
+        """)
+        self.assertIn("requires --traceflow-verify", self.run_tests("--traceflow-bisect", status=4))
+        self.run_tests("--traceflow-bisect", "--traceflow-verify", "--traceflow-max-replays=3")
+        report, = self.reports()
+        self.assertEqual(report["verdict"], "sequence reproduced")
+        self.assertEqual(len(report["checks"]), 3)
+        self.assertEqual(report["checks"][-1]["order"], "target first")
+        self.assertIn("replay budget", report["limits"])
+        self.assertIn("::test_one test_why_example.py::test_unrelated", report["sequence"]["command"])
+
+    def test_shuffle_seed_replays_collection_and_reports_zero(self):
+        self.write("""
+            import pytest
+            @pytest.mark.parametrize("value", range(11))
+            def test_order(value):
+                with open("order", "a") as out:
+                    out.write(str(value) + ",")
+            def test_target():
+                assert False
+        """)
+        self.run_tests("--traceflow-shuffle=0")
+        path = self.root / "order"
+        first = path.read_text()
+        report, = self.reports()
+        self.assertEqual(report["shuffle_seed"], 0)
+        self.assertNotEqual(first, "".join(str(i) + "," for i in range(11)))
+        path.write_text("")
+        output = self.run_tests("--traceflow-shuffle=auto")
+        seed = int(output.split("repeat the order with --traceflow-shuffle=")[1].split()[0])
+        second = path.read_text()
+        path.write_text("")
+        self.run_tests("--traceflow-shuffle=" + str(seed))
+        self.assertEqual(path.read_text(), second)
+        for arg in ("-1", "4294967296", "maybe"):
+            self.run_tests("--traceflow-shuffle=" + arg, status=4)
+        self.run_tests("--traceflow-shuffle=0", mode=False, status=4)
+
     def test_why_is_optional_even_when_plugin_is_installed(self):
         self.write("""
             import sys

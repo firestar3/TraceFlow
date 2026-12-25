@@ -20,8 +20,11 @@ code,.mono{font:14px/1.65 var(--mono);white-space:pre-wrap}
 #verdict{color:var(--warn);font-weight:650;font-size:15px;padding-bottom:10px}
 #verdict.ok{color:var(--ok)}
 section{margin-top:24px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:22px}
-button{background:var(--card);color:var(--ink);font:inherit;cursor:pointer;border-radius:7px;padding:7px 12px;border:1px solid var(--line);text-align:left;overflow-wrap:anywhere}
+button{background:var(--card);color:var(--ink);font:inherit;cursor:pointer;border-radius:7px;padding:7px 12px;border:1px solid var(--line);text-align:left;overflow-wrap:anywhere;min-height:44px;min-width:44px}
 button:hover,button[aria-pressed=true]{background:var(--wash);color:var(--accent);border-color:var(--accent)}
+button:active{box-shadow:inset 0 0 0 2px var(--accent)}
+#sequence{list-style:none;padding:0}
+#sequence li{padding:4px 0}
 button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 #options,#resources{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 18px}
 #candidates,#detail,#copy{font-size:14px}
@@ -51,6 +54,12 @@ footer{margin-top:24px}
 <h1 id="title"></h1>
 <p class="mono" id="failed"></p>
 <p id="meaning"></p>
+<p class="mono" id="seeds" hidden></p>
+<section id="order" hidden>
+<h2>Reproducing sequence</h2>
+<p id="reduced"></p>
+<ol id="sequence" class="mono"></ol>
+</section>
 <section id="evidence" hidden>
 <h2 id="heading">Earlier tests</h2>
 <div id="options" role="group" aria-label="Earlier tests"></div>
@@ -69,7 +78,7 @@ footer{margin-top:24px}
 <section>
 <h2>Verification</h2>
 <p id="checksNote" class="muted"></p>
-<table id="checks" hidden><thead><tr><th>Order</th><th>Earlier test</th><th>Outcome</th></tr></thead><tbody id="rows"></tbody></table>
+<table id="checks" hidden><thead><tr><th>Order</th><th>Earlier tests</th><th>Outcome</th></tr></thead><tbody id="rows"></tbody></table>
 </section>
 <section>
 <h2>Coverage</h2>
@@ -94,16 +103,24 @@ const node = (tag, value, cls) => {
 };
 const label = test => test.name + (test.parameterized ? " [" + test.id + "]" : "");
 const why = {
+  "sequence reproduced":"The target passed alone, failed at the same site after these tests, and passed when run first. This sequence can still contain unnecessary tests. Check what the earlier tests leave behind.",
   "order reproduced":"The failing test passed alone, failed at the same site after the earlier test, and passed in reverse order. These checks isolate a pair. They cannot prove which state change caused the failure.",
   "observed":"The failing test accessed state changed by an earlier test. A read alone does not prove a dependency.",
   "fails alone":"The same failure occurred in a fresh process with only this test selected. Start with the failure site.",
-  "unconfirmed":"No pair was confirmed. Earlier changes can be unrelated to this failure."
+  "unconfirmed":"No order was confirmed. Earlier changes can be unrelated to this failure."
 };
 put("verdict", title(data.verdict));
-if(data.verdict === "order reproduced") $("verdict").className = "ok";
+if(data.verdict === "order reproduced" || data.sequence) $("verdict").className = "ok";
 put("title", data.test.name.split("::").pop());
 put("failed", label(data.test) + " · " + (data.failure.exception || "Failure") + " · " + loc(data.failure.site) + " · " + data.failure.phase);
 put("meaning", why[data.verdict]);
+const seeds = [];
+if(data.shuffle_seed !== undefined) seeds.push("--traceflow-shuffle=" + data.shuffle_seed);
+if(data.randomly_seed !== undefined) seeds.push("--randomly-seed=" + data.randomly_seed);
+if(seeds.length) {
+  $("seeds").hidden = false;
+  put("seeds","Original run · " + seeds.join(" "));
+}
 function choose(id, items, name, show) {
   const group = $(id);
   group.replaceChildren();
@@ -138,9 +155,12 @@ function showCandidate(c) {
     step("Test " + data.test.order + " · failure",loc(data.failure.site),title(data.failure.phase));
     put("hint","Try this if the change was unintended. " + r.suggestion);
   });
+  if(!data.sequence) showCommand(c.command);
+}
+function showCommand(command) {
   put("copy", "Copy command");
-  $("copy").hidden = !c.command;
-  put("command", c.command || "Select the two tests in your editor. Their full IDs were omitted to avoid exposing parameters or unsafe shell syntax.");
+  $("copy").hidden = !command;
+  put("command", command || "Select these tests in your editor. The command was omitted to avoid exposing parameters, unsafe shell syntax or an overly long command.");
 }
 $("copy").onclick = async () => {
   try { await navigator.clipboard.writeText($("command").textContent); put("copy","Copied"); }
@@ -152,25 +172,38 @@ $("copy").onclick = async () => {
     put("copy","Selected for copying");
   }
 };
+if(data.sequence) {
+  const {tests, searched, command} = data.sequence;
+  $("order").hidden = false;
+  put("reduced", "Reproduced with " + tests.length + " of " + searched + " earlier passing tests. Each number shows the original position.");
+  for(const test of [...tests, data.test]) {
+    $("sequence").append(node("li", "#" + test.order + " " + label(test) + (test === data.test ? " · failed" : "")));
+  }
+  $("order").append($("replay"));
+  showCommand(command);
+}
 if(data.candidates.length) {
   $("evidence").hidden = false;
   put("heading",data.verdict === "order reproduced" ? "Reproducing pair" : "Earlier state changes");
   choose("options", data.candidates, c => label(c.test), showCandidate);
 }
-const orders = {alone:"Failing test alone",pair:"Earlier → failing",reverse:"Failing → earlier"};
+const orders = {alone:"Failing test alone",pair:"Earlier → failing",reverse:"Failing → earlier",
+                prefix:"Window → target",subset:"Subset → target","target first":"Target → subset"};
 if(data.checks.length) {
   $("checks").hidden = false;
   put("checksNote","Each attempted order starts in a new Python process. Files and external services can persist between runs.");
   for(const check of data.checks){
     const row = node("tr","");
-    const earlier = node("td",check.name || "—","mono");
+    const positions = check.positions && check.positions.map(i => "#" + i).join(", ");
+    const earlier = node("td",check.name || positions || "None","mono");
     if(check.earlier) earlier.title = check.earlier;
-    row.append(node("td",orders[check.order]),earlier,node("td",check.result));
+    const result = check.result.replace(/^(passed → ){2,}/, s => (s.length / "passed → ".length) + " passed → ");
+    row.append(node("td",orders[check.order]),earlier,node("td",result));
     $("rows").append(row);
   }
 } else put("checksNote",data.candidates.length ? "No reruns recorded. To check this pair, add --traceflow-verify in a disposable test environment." : "No eligible earlier change to verify.");
 put("capture",data.capture === "boundaries" ? "Test boundaries only. Individual read and write locations are unavailable." : "Test boundaries and selected local events. Only supported access sites on the test thread are recorded.");
-put("limits","State tracking is shallow. External services, files and arbitrary object internals are outside its scope." + (data.limits.length ? " Recording limits reached — " + data.limits.join(", ") + "." : ""));
+put("limits","State tracking is shallow. External services, files and arbitrary object internals are outside its scope." + (data.limits.length ? " Limits reached (" + data.limits.join(", ") + ")." : ""));
 </script>
 </body>
 </html>

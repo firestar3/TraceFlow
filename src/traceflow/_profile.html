@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>TraceFlow · Profile</title>
+<style>
+:root {
+  color-scheme:light;
+  --paper:#f7f8fa; --card:#fff; --ink:#162331; --muted:#4d5e6f; --line:#cbd5df;
+  --accent:#3049ab; --wash:#e6ecff; --warn:#884019; --slot:#cedbea; --leaf:#91d9c5;
+  --strong:#006450; --on-strong:#fff; --subtle:#e9edf1; --control:#778697;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+}
+:root[data-theme=dark] {
+  color-scheme:dark;
+  --paper:#111820; --card:#19232f; --ink:#e7eef8; --muted:#b4c3d2; --line:#405266;
+  --accent:#b4c7ff; --wash:#243760; --warn:#ffb286; --slot:#30465d; --leaf:#155a52;
+  --strong:#81e4c6; --on-strong:#09271e; --subtle:#233141; --control:#8195ab;
+}
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+body {
+  margin:0 auto; max-width:1216px; padding:0 clamp(14px,3vw,38px) 32px;
+  background:var(--paper); color:var(--ink); font:15px/1.5 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+}
+h1,h2,p {margin:0}
+h1 {font-size:clamp(25px,3.5vw,36px); line-height:1.15; letter-spacing:-.035em}
+h2 {font-size:20px; letter-spacing:-.025em}
+header,footer,.row,.tools {display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap}
+header {border-bottom:1px solid var(--line); padding:12px 0; margin-bottom:27px}
+header strong {font-size:19px; letter-spacing:-.04em}
+header strong span {font-weight:450; color:var(--muted)}
+footer {border-top:1px solid var(--line); margin-top:30px; padding:16px 0}
+footer,.muted,label {font-size:14px; color:var(--muted)}
+#stats {margin-top:8px}
+#notice {color:var(--warn); margin-top:12px; max-width:82ch}
+label,summary,button,select {cursor:pointer}
+label {display:flex; gap:8px; align-items:center; min-width:0}
+button,select,input {
+  min-width:44px; max-width:100%; min-height:44px; padding:7px 12px;
+  background:var(--card); color:var(--ink); font:inherit; font-size:14px;
+  border:1px solid var(--control); border-radius:6px;
+}
+button {font-weight:600}
+button:hover:enabled,select:hover,input:hover,summary:hover {background:var(--wash); color:var(--accent)}
+button:active:enabled,select:active,summary:active {box-shadow:inset 0 0 0 2px var(--accent)}
+button:disabled {border-color:var(--line); background:var(--subtle); color:var(--muted); cursor:not-allowed}
+:focus-visible {outline:3px solid var(--accent); outline-offset:2px}
+.tools {margin:24px 0 14px; gap:12px 24px; justify-content:flex-start}
+.tools label {font-weight:550}
+.tools input {width:clamp(180px,25vw,350px); font-weight:400}
+.tools select {font-weight:400}
+#search {flex:1; justify-content:flex-end}
+#chart {padding:clamp(12px,2vw,22px); border:1px solid var(--line); border-radius:10px; background:var(--card)}
+#scope {display:flex; gap:7px}
+#path {margin:10px 0 4px; font:14px/1.55 var(--mono)}
+#rule {margin-bottom:16px}
+#viewport {max-height:min(60vh,610px); overflow-y:auto; padding:4px}
+#graph {position:relative; min-height:46px}
+.block {
+  position:absolute; display:block; overflow:hidden; height:44px; min-width:0;
+  background:var(--slot); color:var(--ink); text-align:left; border:0; border-radius:3px;
+  font:600 14px/44px var(--mono); padding:0; white-space:nowrap; text-overflow:ellipsis;
+}
+.block.wide {padding:0 10px}
+.block.leaf {background:var(--leaf)}
+.block.hottest {background:var(--strong); color:var(--on-strong)}
+.block.dim {background:var(--subtle); color:var(--muted)}
+.block.match {box-shadow:inset 0 0 0 3px var(--accent); background:var(--wash); color:var(--accent)}
+button.block:hover:enabled {box-shadow:inset 0 0 0 2px var(--accent)}
+button.block:focus-visible {z-index:1; outline-offset:0}
+#detail {margin-top:12px; min-height:1.6em; font-size:14px}
+#hotspots {margin-top:28px}
+#hotspots p {margin:6px 0 12px}
+table {border-collapse:collapse; width:100%; table-layout:fixed; font-size:14px}
+th,td {text-align:right; padding:10px 6px; border-bottom:1px solid var(--line); vertical-align:top}
+th {font-weight:550; color:var(--muted)}
+th:first-child,td:first-child {text-align:left; width:50%; padding-left:0}
+th:last-child,td:last-child {padding-right:0}
+.mono,summary,.location {font:14px/1.5 var(--mono)}
+.location,summary {color:var(--muted); display:block}
+summary {display:list-item; min-height:44px; padding:10px 0; color:var(--accent)}
+details ul {margin:0 0 10px; padding-left:20px}
+.meter {display:block; height:5px; background:var(--subtle); margin:8px 0 0; border-radius:2px}
+.meter span {display:block; height:100%; background:var(--strong); border-radius:inherit}
+#more {margin-top:16px}
+#empty {margin:24px 0}
+@media (max-width:760px) {
+  .tools {align-items:stretch; display:grid; grid-template-columns:minmax(0,1fr); gap:8px}
+  .tools label,#search {justify-content:space-between}
+  .tools input,.tools select {width:70%; font-size:16px}
+  th:first-child,td:first-child {width:44%}
+  .count {display:none}
+  header {margin-bottom:20px}
+  #hotspots .row {align-items:flex-start}
+}
+@media (max-width:480px) {
+  header strong {font-size:17px}
+  .row {gap:8px}
+  th,td {padding:10px 3px; font-size:13px}
+  .location,summary,.mono {font-size:13px}
+  #scope button {padding:6px 9px}
+  #path {font-size:13px}
+  #hotspots .row {display:grid; grid-template-columns:1fr}
+  #sort {flex:1}
+}
+@media print {
+  .tools,label,#scope,#more {display:none}
+  .block,.meter {print-color-adjust:exact}
+  #viewport {overflow:visible; max-height:none}
+}
+</style>
+</head>
+<body>
+<header>
+  <strong>TraceFlow <span>/ Profile</span></strong>
+  <label>Theme <select id="theme"><option value="auto">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+</header>
+<main>
+  <h1 id="title">Python profile</h1>
+  <p class="muted" id="stats">Reading local samples…</p>
+  <noscript>Enable JavaScript to explore this profile or read the JSON export.</noscript>
+  <p id="notice" hidden></p>
+  <div id="workspace" hidden>
+    <div class="tools">
+      <label id="threads">Thread <select id="thread"><option value="all">All threads</option></select></label>
+      <label>View <select id="direction"><option value="calls">Call tree</option><option value="callers">Callers</option></select></label>
+      <label id="search">Find <input type="search" id="find" placeholder="Function or file" autocomplete="off" spellcheck="false"></label>
+    </div>
+    <section id="chart" aria-labelledby="chartTitle">
+      <div class="row">
+        <h2 id="chartTitle">Flame graph</h2>
+        <div id="scope"><button id="up" type="button">Up one level</button><button id="reset" type="button">Reset zoom</button></div>
+      </div>
+      <p id="path" aria-live="polite"></p>
+      <p id="rule" class="muted"></p>
+      <div id="viewport"><div id="graph" role="group" aria-label="Sampled call paths"></div></div>
+      <p id="detail" aria-live="polite"></p>
+    </section>
+    <section id="hotspots" aria-labelledby="hotTitle">
+      <div class="row">
+        <h2 id="hotTitle">Hotspots</h2>
+        <label>Sort by <select id="sort"><option value="self">Self time</option><option value="total">Total time</option><option value="name">Function name</option></select></label>
+      </div>
+      <p id="help" class="muted">Self time goes to the deepest project frame. Total time includes its callees. Select a source location to see sampled lines.</p>
+      <table aria-label="Time by function" aria-describedby="help">
+        <thead><tr><th>Function</th><th>Self (ms)</th><th>Share</th><th>Total (ms)</th><th class="count">Samples</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p id="empty" role="status" hidden>No matching functions in this view. Clear the search or reset zoom.</p>
+      <button id="more" type="button" hidden>Show more functions</button>
+    </section>
+  </div>
+</main>
+<footer><span>TraceFlow · Offline report</span><span>Sampling includes time spent waiting. Short calls can be missed.</span></footer>
+<script type="application/json" id="data">{{data}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const put = (id, value) => { $(id).textContent = value; };
+const make = (tag, text, cls = "") => {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = cls;
+  return el;
+};
+const ms = us => (us / 1000).toFixed(2);
+const percent = ratio => (100 * ratio).toFixed(1) + "%";
+const dark = matchMedia("(prefers-color-scheme: dark)");
+function theme() {
+  const mode = $("theme").value;
+  document.documentElement.dataset.theme = mode === "auto" ? (dark.matches ? "dark" : "light") : mode;
+}
+theme();
+$("theme").onchange = theme;
+dark.addEventListener("change", theme);
+
+function openProfile(data) {
+  const {frames, stacks, samples} = data;
+  const threads = [...new Set(samples.map(s => s.thread))].sort((a,b) => a-b);
+  const warnings = [...(data.warnings || [])];
+  put("title", data.title);
+  document.title = data.title + " · TraceFlow profile";
+  put("stats", ms(data.duration_us) + " ms elapsed · " + samples.length.toLocaleString() +
+      " samples · " + data.interval_ms + " ms requested interval · " + threads.length +
+      (threads.length === 1 ? " thread" : " threads"));
+  if(data.incomplete) warnings.push("The program stopped with an error. This profile covers the run up to that point.");
+  if(data.truncated) warnings.push("Partial recording (" + data.limits.join(", ") + ").");
+  if(!samples.length) warnings.push("No project samples. Try a longer workload, a wider --root or a smaller --interval-ms.");
+  if(warnings.length) {
+    $("notice").hidden = false;
+    put("notice", warnings.join(" "));
+  }
+  if(!samples.length) return;
+  for(const id of threads) {
+    $("thread").add(new Option(id ? "Worker " + id : "Profiled thread", String(id)));
+  }
+  $("threads").hidden = threads.length < 2;
+  $("workspace").hidden = false;
+  const reverse = stacks.map(stack => stack.slice().reverse());
+  const symbols = frames.map(f => (f.name + " " + f.file).toLowerCase());
+  const graph = $("graph");
+  let paths = stacks, scope = [], total, weights, stats, hottest, query = "", limit = 40;
+
+  function measure() {
+    const thread = $("thread").value;
+    const included = paths.map(path => scope.every((id,i) => path[i] === id));
+    total = 0;
+    weights = new Map();
+    stats = new Map();
+    function entry(id) {
+      if(!stats.has(id)) stats.set(id, {id, self:0, total:0, count:0, lines:new Map()});
+      return stats.get(id);
+    }
+    for(const sample of samples) {
+      const {stack, weight_us, line} = sample;
+      if(!included[stack] || (thread !== "all" && sample.thread !== Number(thread))) continue;
+      total += weight_us;
+      weights.set(stack, (weights.get(stack) || 0) + weight_us);
+      const path = stacks[stack], leaf = entry(path[path.length - 1]);
+      leaf.self += weight_us;
+      leaf.count++;
+      leaf.lines.set(line, (leaf.lines.get(line) || 0) + weight_us);
+    }
+    // Recursion contributes to a function's inclusive time once per stack.
+    for(const [index, weight] of weights) {
+      for(const id of new Set(stacks[index])) entry(id).total += weight;
+    }
+    hottest = [...stats.values()].reduce((best,row) => row.self > best.self ? row : best);
+  }
+
+  function zoom(path, keyboard) {
+    scope = path;
+    $("viewport").scrollTop = 0;
+    update();
+    if(keyboard) (scope.length ? $("up") : $("direction")).focus();
+  }
+  function hint() {
+    const f = frames[hottest.id];
+    const top = [...hottest.lines].sort((a,b) => b[1]-a[1])[0];
+    put("detail", "Most self time · " + f.name + " · " + percent(hottest.self / total) +
+        " · hottest line " + f.file + ":" + top[0] + " (" + ms(top[1]) + " ms)");
+  }
+  function draw() {
+    const width = graph.clientWidth;
+    const start = Math.max(0, scope.length - 1);
+    const output = document.createDocumentFragment();
+    let rows = 0;
+    function layer(entries, depth, offset) {
+      const children = new Map();
+      for(const [index, weight] of entries) {
+        const id = paths[index][depth];
+        if(id === undefined) continue;
+        if(!children.has(id)) children.set(id, {id, weight:0, entries:[], leaf:0});
+        const group = children.get(id);
+        group.entries.push([index, weight]);
+        group.weight += weight;
+        const path = stacks[index];
+        if(path[path.length - 1] === id) group.leaf += weight;
+      }
+      for(const group of [...children.values()].sort((a,b) => b.weight - a.weight)) {
+        const x = offset;
+        offset += group.weight;
+        const pixels = group.weight / total * width;
+        if(pixels < 1) continue;
+        const frame = frames[group.id];
+        const ratio = percent(group.weight / total);
+        const description = frame.name + " · " + frame.file + ":" + frame.line +
+                            " · " + ms(group.weight) + " ms on this path · " + ratio;
+        const clickable = pixels >= 46 && depth >= scope.length;
+        const text = pixels < 46 ? "" : frame.name + (pixels > 145 ? "  " + ratio : "");
+        const block = make(clickable ? "button" : "span", text, "block");
+        if(pixels >= 46) block.classList.add("wide");
+        if(group.leaf && group.id === hottest.id) block.classList.add("hottest");
+        else if(group.leaf) block.classList.add("leaf");
+        if(query) block.classList.add(symbols[group.id].includes(query) ? "match" : "dim");
+        block.style.left = x / total * 100 + "%";
+        block.style.width = Math.max(1, pixels - (pixels >= 3 ? 2 : 0)) + "px";
+        block.style.top = (depth - start) * 46 + "px";
+        block.title = description;
+        block.onmouseenter = block.onfocus = () => put("detail", description);
+        block.onmouseleave = block.onblur = hint;
+        if(clickable) {
+          block.type = "button";
+          block.setAttribute("aria-label", text + " · Zoom to " + frame.file + ":" + frame.line +
+                             " · " + ms(group.weight) + " ms on this path");
+          block.onclick = e => zoom(paths[group.entries[0][0]].slice(0,depth + 1), e.detail === 0);
+        }
+        output.append(block);
+        rows = Math.max(rows, depth - start + 1);
+        layer(group.entries, depth + 1, x);
+      }
+    }
+    layer(weights, start, 0);
+    graph.style.height = rows * 46 + "px";
+    graph.replaceChildren(output);
+    hint();
+  }
+
+  function locations(row) {
+    const f = frames[row.id];
+    const cell = make("td", "");
+    cell.append(make("strong", f.name, "mono"));
+    if(!row.lines.size) {
+      cell.append(make("span", f.file + ":" + f.line + " · definition", "location"));
+      return cell;
+    }
+    const lines = [...row.lines].sort((a,b) => b[1]-a[1]);
+    const details = make("details", "");
+    details.append(make("summary", f.file + ":" + lines[0][0]));
+    details.ontoggle = () => {
+      if(!details.open || details.childElementCount > 1) return;
+      details.append(make("div", "Sampled self time by line", "muted"));
+      const list = make("ul", "");
+      for(const [line, us] of lines) list.append(make("li", "Line " + line + " · " + ms(us) + " ms"));
+      details.append(list);
+    };
+    cell.append(details);
+    return cell;
+  }
+
+  function table() {
+    const sort = $("sort").value;
+    const rows = [...stats.values()].filter(row => symbols[row.id].includes(query));
+    rows.sort((a,b) => (sort === "name" ? 0 : b[sort] - a[sort]) ||
+                        frames[a.id].name.localeCompare(frames[b.id].name));
+    const output = document.createDocumentFragment();
+    for(const row of rows.slice(0, limit)) {
+      const tr = make("tr", "");
+      const share = row.self / total;
+      const cell = make("td", percent(share));
+      const meter = make("span", "", "meter");
+      const fill = make("span", "");
+      fill.style.width = share * 100 + "%";
+      meter.append(fill);
+      cell.append(meter);
+      tr.append(locations(row), make("td", ms(row.self)), cell, make("td", ms(row.total)),
+                make("td", row.count.toLocaleString(), "count"));
+      output.append(tr);
+    }
+    $("rows").replaceChildren(output);
+    $("empty").hidden = rows.length !== 0;
+    $("more").hidden = rows.length <= limit;
+    put("hotTitle", query ? "Hotspots (" + rows.length + " matching)" : "Hotspots");
+  }
+
+  function update() {
+    paths = $("direction").value === "calls" ? stacks : reverse;
+    measure();
+    const trail = scope.slice(-3).map(id => frames[id].name).join(" / ");
+    const name = scope.length ? (scope.length > 3 ? "… / " : "") + trail : "All paths";
+    const multi = $("thread").value === "all" && threads.length > 1;
+    put("path", name + " · " + ms(total) + (multi ? " ms across threads" : " ms sampled"));
+    const order = paths === stacks ? "Entry points first." : "Deepest frames first.";
+    put("rule", order + " Width shows the share of sampled time. Select a frame to zoom in.");
+    $("up").disabled = $("reset").disabled = !scope.length;
+    limit = 40;
+    draw();
+    table();
+  }
+
+  $("thread").onchange = $("direction").onchange = () => zoom([]);
+  $("reset").onclick = e => zoom([], e.detail === 0);
+  $("up").onclick = e => zoom(scope.slice(0,-1), e.detail === 0);
+  $("more").onclick = () => { limit += 40; table(); };
+  $("sort").onchange = table;
+  $("find").oninput = () => {
+    query = $("find").value.toLowerCase().trim();
+    limit = 40;
+    draw();
+    table();
+  };
+  document.addEventListener("keydown", e => {
+    if(e.key === "Escape" && e.target !== $("find") && e.target.tagName !== "SELECT" && scope.length) {
+      zoom(scope.slice(0,-1), true);
+    }
+  });
+  update();
+  let lastWidth = graph.clientWidth;
+  new ResizeObserver(() => {
+    if(graph.clientWidth !== lastWidth) {
+      lastWidth = graph.clientWidth;
+      draw();
+    }
+  }).observe(graph);
+}
+
+try {
+  openProfile(JSON.parse($("data").textContent));
+} catch(error) {
+  $("workspace").hidden = true;
+  $("notice").hidden = false;
+  put("stats", "Unable to display this profile");
+  put("notice", "The embedded report could not be read. Regenerate the HTML file or inspect the JSON export.");
+  console.error(error);
+}
+</script>
+</body>
+</html>

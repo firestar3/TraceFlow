@@ -35,6 +35,20 @@ jobs:
           traceflow diff before.json after.json --fail-on-extra-calls 0 || status=$?
           test "$status" = 1
       - run: traceflow --demo --html checkout.html --summary
+      - name: Check the installed profiler and both Speedscope formats
+        run: |
+          traceflow --profile --demo --html profile.html --json sample.json --speedscope sample.speed.json
+          traceflow --demo --speedscope calls.speed.json
+          traceflow diff sample.json sample.json --fail-on-extra-ms 0
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          assert "Flame graph" in Path("profile.html").read_text(encoding="utf-8")
+          for file, kind in [("sample", "sampled"), ("calls", "evented")]:
+              report = json.loads(Path(file + ".speed.json").read_text(encoding="utf-8"))
+              assert report["shared"]["frames"]
+              assert report["profiles"][0]["type"] == kind
+          PY
 
   why:
     runs-on: ubuntu-22.04
@@ -72,6 +86,8 @@ jobs:
           persist-credentials: false
       - name: Compare baseline, pair, intervening tests and unrelated failures
         run: python benchmarks/why/validate.py subjects --project "$PROJECT"
+      - name: Find each hidden trigger in three positions and check independent failures
+        run: python benchmarks/why/validate.py subjects --project "$PROJECT" --mode bisect --mode bisect-controls
 
   release:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'

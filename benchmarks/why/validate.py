@@ -47,7 +47,7 @@ def test_divide():
 """
 
 
-def invoke(project, nodes, expected, verify=False, controls=False, mixed=False):
+def invoke(project, nodes, expected, verify=False, controls=False, mixed=False, extra=()):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "project"
         shutil.copytree(project, dest, ignore=shutil.ignore_patterns(
@@ -69,7 +69,7 @@ def invoke(project, nodes, expected, verify=False, controls=False, mixed=False):
         if verify:
             args.extend(["-p", "traceflow.pytest_plugin", "--traceflow=why", "--traceflow-verify"])
         started = time.monotonic()
-        run = subprocess.run(args + nodes, check=False, cwd=dest, env=env, capture_output=True, timeout=180,
+        run = subprocess.run(args + list(extra) + nodes, check=False, cwd=dest, env=env, capture_output=True, timeout=180,
                              encoding="utf-8", errors="replace")
         elapsed = round(time.monotonic() - started, 3)
         pattern = "...F" if mixed else ".F"
@@ -84,16 +84,38 @@ def invoke(project, nodes, expected, verify=False, controls=False, mixed=False):
 
 
 def exercise(job):
-    project, mode, victim = job
+    project, mode, victim, position = job
     name = project.name
     earlier = CASES[name]["earlier"]
     row = {"project": name, "mode": mode}
     if victim:
         row["affected"] = victim
-    if mode == "controls":
-        reports, row["seconds"] = invoke(project, [earlier, "test_tf_controls.py"], 1, True, True)
+    # Hide the known changes so the pair heuristic gets no state evidence.
+    filters = ["--traceflow-env=TF_ABSENT", "--traceflow-module=tf_absent"]
+    search = filters + ["--traceflow-bisect"]
+    if mode in ("controls", "bisect-controls"):
+        extra = search if mode == "bisect-controls" else ()
+        reports, row["seconds"] = invoke(project, [earlier, "test_tf_controls.py"], 1, True, True, extra=extra)
         row["verdicts"] = [r["verdict"] for r in reports]
         row["ok"] = all(r["verdict"] == "fails alone" and not r["candidates"] for r in reports)
+    elif mode == "bisect":
+        nodes = ["test_tf_noise.py::test_set_flag", "test_tf_noise.py::test_set_other_flag", victim]
+        nodes.insert(position - 1, earlier)
+        row["position"] = position
+        plain, row["pair_seconds"] = invoke(project, nodes, 1, True, mixed=True, extra=filters)
+        found, row["seconds"] = invoke(project, nodes, 1, True, mixed=True, extra=search)
+        report = found[0]
+        row.update(without_search=plain[0]["verdict"], verdict=report["verdict"],
+                   sequence=[t["name"] for t in report.get("sequence", {}).get("tests", [])],
+                   checks=report["checks"])
+        row["ok"] = (not plain[0]["candidates"] and row["without_search"] == "unconfirmed"
+                     and row["verdict"] == "sequence reproduced" and row["sequence"] == [earlier]
+                     and report["test"]["name"] == victim.partition("[")[0]
+                     and len(row["checks"]) <= 9 and row["checks"][0]["result"] == "passed"
+                     and any(c.get("positions") == [position] and c["result"] == "passed → same failure"
+                             for c in row["checks"])
+                     and row["checks"][-1] == {"order": "target first", "positions": [position],
+                                               "result": "passed → passed"})
     elif mode == "baseline":
         row["seconds"] = [invoke(project, nodes, code)[1] for nodes, code in
                           (([victim], 0), ([earlier, victim], 1), ([victim, earlier], 0))]
@@ -121,15 +143,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("projects", type=Path, help="Directory of checkouts named as in cases.json")
     parser.add_argument("--project", action="append", choices=CASES)
-    parser.add_argument("--mode", action="append", choices=("baseline", "why", "mixed", "controls"))
+    parser.add_argument("--mode", action="append",
+                        choices=("baseline", "why", "mixed", "controls", "bisect", "bisect-controls"))
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     jobs = []
     for name in args.project or CASES:
         for mode in args.mode or ("baseline", "why", "mixed", "controls"):
-            for victim in [None] if mode == "controls" else CASES[name]["affected"]:
-                jobs.append((args.projects.resolve() / name, mode, victim))
+            for victim in [None] if mode.endswith("controls") else CASES[name]["affected"]:
+                for position in (1, 2, 3) if mode == "bisect" else (None,):
+                    jobs.append((args.projects.resolve() / name, mode, victim, position))
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         rows = list(pool.map(exercise, jobs))
     if args.output:

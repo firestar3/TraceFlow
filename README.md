@@ -13,6 +13,11 @@ You can still [compare performance between two runs](#catch-a-regression-before-
 [trace a script without editing it](#trace-your-own-project).
 The CLI and decorators use only the Python standard library.
 
+**Development preview.** This checkout adds [sampling and flame graphs](#find-a-hot-line),
+Speedscope timelines and a [search for hidden test dependencies](#find-a-test-order-dependency).
+Install the checkout in a virtual environment with `python -m pip install ".[pytest]"`.
+The new options are separate from the published 2.0.0 release.
+
 ## Find a test order dependency
 
 Run your usual test selection, including earlier passing tests.
@@ -48,6 +53,42 @@ monitoring slots. Earlier versions can compare state and verify the pair.
 [Try the example and its fix](https://github.com/firestar3/TraceFlow/blob/main/docs/why.md)
 · [Download the sample report](https://github.com/firestar3/TraceFlow/releases/download/v2.0.0/why.html)
 · [See the 20-case benchmark](https://github.com/firestar3/TraceFlow/tree/main/benchmarks/why)
+
+If no state change explains the failure, the development build can try
+a short sequence of earlier tests and remove unrelated steps. In a disposable
+checkout, the [cart example](examples/cart_order.py) needs two earlier tests
+to trigger the failure. This command deliberately exits with status 1.
+
+```bash
+python -m pytest --traceflow=why --traceflow-verify --traceflow-bisect examples/cart_order.py
+```
+
+To look for order problems, use `--traceflow=why --traceflow-shuffle=auto`
+and repeat the printed seed. Shuffling changes execution order. Only
+`--traceflow-verify` permits extra runs. Read the [replay limits](docs/why.md)
+before using it with a real suite.
+
+## Find a hot line
+
+For a long-running script, sample stacks with the development build.
+Try the bundled checkout first.
+
+```bash
+traceflow --profile --demo --html profile.html --json profile.json
+traceflow --profile --threads --root . --html workers.html app.py
+```
+
+Open `profile.html` locally. Select a path in the flame graph to zoom in.
+Switch to **Callers** to start from the most expensive functions. In
+**Hotspots**, select a file location to see sampled time by line.
+Wall-clock samples include waits and can miss short calls. Use the exact
+tracer below when counts matter.
+
+Both modes can write `--speedscope run.speedscope.json`. Compare two
+sampled JSON files with `traceflow diff before.json after.json` to see
+estimated self time and each function's share of the recording.
+The [profiling guide](docs/profiling.md) covers the Python context manager,
+thread selection, report privacy and measurement limits.
 
 ## Try the demo
 

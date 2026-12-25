@@ -43,6 +43,10 @@ def main():
     root, nodes = request["root"], request["nodes"]
     args = ["-q", "-p", "no:traceflow", "-p", "no:cacheprovider", "-o", "addopts=",
             "--rootdir", root, "--tb=no"]
+    if request.get("randomly"):
+        args.extend(["-p", "randomly", *request["randomly"]])
+    else:
+        args.extend(["-p", "no:randomly"])
     if request["ini"]:
         args.extend(["-c", request["ini"]])
     if request["cut"]:

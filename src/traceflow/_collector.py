@@ -4,13 +4,11 @@ import dis
 import inspect
 import sys
 from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
 from time import perf_counter
 from typing import Optional
 from zipimport import zipimporter
 
-_STDLIB_ARCHIVE = getattr(dis.__spec__.loader, "archive", None)
+from ._sources import source_lookup, zip_origin
 
 
 @dataclass
@@ -36,63 +34,39 @@ def _normal_exit(frame):
 class Recorder:
     """Record only the selected Python functions in the current thread."""
 
-    def __init__(self, script, root=None, max_depth=None, max_calls=10000):
+    def __init__(self, script, root=None, max_depth=None, max_calls=10000, *, timeline=False):
         self.calls = []
+        self.timeline = [] if timeline else None
         self.truncated = False
         self._stack = []
         self._max_depth = max_depth
         self._max_calls = max_calls
-        initial_dir = Path.cwd()
-        package = Path(__file__).resolve().parent
-
-        @lru_cache(maxsize=512)
-        def source(filename):
-            if filename.startswith("<"):
-                return None
-            try:
-                path = (initial_dir / filename).resolve()
-                if root is None:
-                    return script.name if path == script else None
-                relative = path.relative_to(root)
-                if package in path.parents and path != script:
-                    return None
-                if any(part in {".venv", "venv", "site-packages", "dist-packages"}
-                       for part in relative.parts[:-1]) and path != script:
-                    return None
-                return relative.as_posix()
-            except (OSError, ValueError, RuntimeError):
-                return None
-
-        self._source = source
+        self._source = source_lookup(script, root)
 
     def __enter__(self):
         self._previous = sys.gettrace()
+        self.started = perf_counter()
         sys.settrace(self._enter_call)
         return self
 
     def __exit__(self, *exc):
         sys.settrace(self._previous)
+        self.ended = perf_counter()
 
     def _enter_call(self, frame, event, arg):
+        if self.truncated or event != "call":
+            return None
         code = frame.f_code
         # Exclude module/class bodies and synthetic comprehension frames.
-        if (event != "call" or self.truncated or
-                not code.co_flags & inspect.CO_OPTIMIZED or
-                code.co_name in ("<listcomp>", "<dictcomp>", "<setcomp>", "<genexpr>")):
+        if (not code.co_flags & inspect.CO_OPTIMIZED or
+                code.co_name in {"<listcomp>", "<dictcomp>", "<setcomp>", "<genexpr>"}):
             return None
         depth = len(self._stack)
         if self._max_depth is not None and depth >= self._max_depth:
             return None
-        origin = code.co_filename
-        # Embedded Python can give zipped stdlib functions bare names like "os.py".
         loader = frame.f_globals.get("__loader__")
-        if isinstance(loader, zipimporter):
-            if loader.archive == _STDLIB_ARCHIVE:
-                return None
-            origin = frame.f_globals.get("__file__")
-            if not isinstance(origin, str):
-                return None
-        filename = self._source(origin)
+        path = zip_origin(frame, loader) if isinstance(loader, zipimporter) else code.co_filename
+        filename = self._source(path)
         if filename is None:
             return None
         if len(self.calls) >= self._max_calls:
@@ -102,7 +76,10 @@ class Recorder:
         call = Call(code.co_name, filename, code.co_firstlineno, depth)
         self.calls.append(call)
         frame.f_trace_lines = False
-        self._stack.append((call, perf_counter()))
+        started = perf_counter()
+        self._stack.append((call, started))
+        if self.timeline is not None:
+            self.timeline.append(("O", call, started))
         return self._in_call
 
     def _in_call(self, frame, event, arg):
@@ -111,9 +88,13 @@ class Recorder:
         elif event == "return":
             ended = perf_counter()
             call, started = self._stack.pop()
+            if self.timeline is not None:
+                self.timeline.append(("C", call, ended))
             call.duration_ms = (ended - started) * 1000
             # Each recorded child subtracts its inclusive time once.
-            call.self_ms = max(0.0, call.self_ms + call.duration_ms)
+            call.self_ms += call.duration_ms
+            if call.self_ms < 0:
+                call.self_ms = 0.0
             if self._stack:
                 self._stack[-1][0].self_ms -= call.duration_ms
             if call.exception and (arg is not None or _normal_exit(frame)):

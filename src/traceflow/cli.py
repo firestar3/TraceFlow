@@ -20,30 +20,42 @@ def _positive(value):
 def _parse(argv):
     parser = argparse.ArgumentParser(
         prog="traceflow", allow_abbrev=False,
-        description="Trace a Python script without adding decorators. Try traceflow --demo.",
+        description="Trace a Python script or sample its stacks. Try traceflow --demo or traceflow --profile --demo.",
         epilog="Put TraceFlow options before the script. The script runs with your permissions. "
                "Compare two JSON reports with traceflow diff BEFORE AFTER. See traceflow diff --help.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--demo", action="store_true", help="trace the built-in checkout example")
     parser.add_argument("--root", type=Path, metavar="DIR",
-                        help="include modules under DIR (default: script only)")
+                        help="include modules under DIR (default: script only, script directory with --profile)")
     parser.add_argument("--max-depth", type=_positive, metavar="N",
                         help="trace at most N levels (1 shows top-level calls)")
-    parser.add_argument("--max-calls", type=_positive, default=10000, metavar="N",
+    parser.add_argument("--max-calls", type=_positive, metavar="N",
                         help="record at most N calls (default: 10000)")
     parser.add_argument("--summary", action="store_true",
                         help="show the top 20 functions by self time instead of the tree")
+    group = parser.add_argument_group("sampling")
+    group.add_argument("--profile", action="store_true", help="sample Python stacks by elapsed time")
+    group.add_argument("--interval-ms", type=float, metavar="MS", help="sampling delay in milliseconds (default: 5)")
+    group.add_argument("--threads", action="store_true", help="include other threads running project code")
+    group.add_argument("--max-samples", type=_positive, metavar="N",
+                       help="record at most N samples across all threads (default: 50000)")
+    parser.add_argument("--speedscope", type=Path, metavar="FILE", help="write a Speedscope JSON timeline")
     parser.add_argument("--html", type=Path, metavar="FILE", help="write an offline HTML report")
-    parser.add_argument("--json", type=Path, metavar="FILE", help="write machine-readable call data")
+    parser.add_argument("--json", type=Path, metavar="FILE", help="write machine-readable recording data")
     parser.add_argument("--force", action="store_true", help="replace existing reports")
     parser.add_argument("script", nargs="?", help="Python file to run")
     parser.add_argument("args", nargs=argparse.REMAINDER, help="arguments passed to the script")
     opts = parser.parse_args(argv)
+    if opts.profile:
+        if opts.max_depth or opts.max_calls:
+            parser.error("--max-depth and --max-calls apply to exact traces. Use --max-samples with --profile.")
+    elif opts.threads or opts.max_samples or opts.interval_ms is not None:
+        parser.error("--threads, --max-samples and --interval-ms require --profile")
     if opts.demo:
         if opts.script or opts.root:
             parser.error("--demo cannot be combined with a script or --root")
-        opts.script = str(Path(__file__).with_name("_demo.py"))
+        opts.script = str(Path(__file__).with_name("_profile_demo.py" if opts.profile else "_demo.py"))
     if not opts.script:
         parser.error("provide a Python script or use --demo")
     script = Path(opts.script).resolve()
@@ -57,7 +69,7 @@ def _parse(argv):
     # Check all paths before running potentially expensive or stateful code.
     # Resolve before the script gets a chance to change working directory.
     used = [script]
-    for kind in ("json", "html"):
+    for kind in ("json", "html", "speedscope"):
         dest = getattr(opts, kind)
         if dest is None:
             continue
@@ -70,11 +82,47 @@ def _parse(argv):
             parser.error(f"{dest} already exists (use --force to replace it)")
         used.append(dest)
         setattr(opts, kind, dest)
-    return opts, script
+    if opts.profile:
+        from .profiling import Profiler
+        if not callable(getattr(sys, "_current_frames", None)):
+            parser.error("profiling requires sys._current_frames()")
+        try:
+            interval = opts.interval_ms if opts.interval_ms is not None else 5
+            recording = Profiler(opts.root or script.parent, interval_ms=interval,
+                                 threads=opts.threads, max_samples=opts.max_samples or 50000)
+        except ValueError as error:
+            parser.error(str(error))
+        recording._script = script
+    else:
+        recording = Recorder(script, opts.root, opts.max_depth, opts.max_calls or 10000,
+                             timeline=bool(opts.speedscope))
+    return opts, script, recording
 
 
 def _say(message):
     print(message, file=sys.stderr)
+
+
+def _write(dest, text, force):
+    with dest.open("w" if force else "x", encoding="utf-8") as f:
+        f.write(text)
+    _say(f"TraceFlow: wrote {dest}")
+
+
+def _profile_output(opts, script, recording, incomplete):
+    import json
+
+    from . import _profile_report
+
+    data = recording.report("Checkout demo" if opts.demo else script.name)
+    for line in _profile_report.summary(data):
+        _say(line)
+    if opts.html:
+        _write(opts.html, _profile_report.render_html(data), opts.force)
+    if opts.json:
+        _write(opts.json, json.dumps(data, allow_nan=False), opts.force)
+    if opts.speedscope:
+        _write(opts.speedscope, _profile_report.render_speedscope(data), opts.force)
 
 
 def _tree(calls):
@@ -114,12 +162,15 @@ def _output(opts, script, recording, incomplete):
         _say("TraceFlow: no matching function calls. Try --root DIR to include other files.")
     elif opts.summary:
         _summary(calls)
-    elif not (opts.html or opts.json):
+    elif not (opts.html or opts.json or opts.speedscope):
         _tree(calls)
     if recording.truncated:
         _say(f"TraceFlow: showing the first {len(calls)} calls. Increase --max-calls for more.")
 
     title = "Checkout demo" if opts.demo else script.name
+    if opts.speedscope:
+        from ._profile_report import render_timeline
+        _write(opts.speedscope, render_timeline(title, recording, incomplete), opts.force)
     for kind, dest in (("html", opts.html), ("json", opts.json)):
         if dest is None:
             continue
@@ -127,9 +178,7 @@ def _output(opts, script, recording, incomplete):
             text = render_html(title, calls, recording.truncated)
         else:
             text = render_json(title, calls, recording.truncated, incomplete=incomplete)
-        with dest.open("w" if opts.force else "x", encoding="utf-8") as f:
-            f.write(text)
-        _say(f"TraceFlow: wrote {dest}")
+        _write(dest, text, opts.force)
 
 
 def main(argv=None):
@@ -137,15 +186,17 @@ def main(argv=None):
     if argv[:1] == ["diff"]:
         from ._diff_cli import main as diff
         return diff(argv[1:])
-    opts, script = _parse(argv)
-    recording = Recorder(script, opts.root, opts.max_depth, opts.max_calls)
+    opts, script, recording = _parse(argv)
+    output = _profile_output if opts.profile else _output
     old_argv, old_path = sys.argv, sys.path
     sys.argv = [opts.script] + opts.args
     sys.path = [str(script.parent)] + old_path[1:]
     status = 0
     incomplete = True
+    started = False
     try:
         with recording:
+            started = True
             runpy.run_path(opts.script, run_name="__main__")
         incomplete = False
     except SystemExit as exc:
@@ -156,7 +207,8 @@ def main(argv=None):
         # Keep partial reports on failure, without replacing a script's
         # original exception or SystemExit with a file-writing error.
         try:
-            _output(opts, script, recording, incomplete)
+            if started:
+                output(opts, script, recording, incomplete)
         except OSError as exc:
             _say(f"TraceFlow: could not write report: {exc}")
             status = 1

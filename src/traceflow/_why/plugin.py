@@ -1,6 +1,7 @@
 """Single-worker pytest history, including setup and teardown."""
 
 import os
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from types import FunctionType, MethodType
@@ -9,6 +10,7 @@ import pytest
 
 from .model import Sources, Test, command, printable, references, signature
 from .monitor import Monitor
+from .order import shuffle
 from .report import describe, github, save, suggestion
 from .state import State
 from .verify import Verifier
@@ -28,6 +30,9 @@ class Why:
         self.summary = config.invocation_params.dir / summary if summary else None
         self.sources = Sources(config.rootpath)
         self.verifier = Verifier(config) if config.getoption("traceflow_verify") else None
+        self.history = deque(maxlen=64) if config.getoption("traceflow_bisect") else None
+        self.seed = config.getoption("traceflow_shuffle")
+        self.replay_options = []
         self.monitor = None
         self.current = None
         self.pending = []
@@ -54,6 +59,27 @@ class Why:
     def pytest_unconfigure(self):
         self._stop()
 
+    def pytest_sessionstart(self, session):
+        if self.seed is not None:
+            self.messages.append(f"TraceFlow Why · repeat the order with --traceflow-shuffle={self.seed}")
+        # pytest-randomly resolves 'last' and automatic seeds in pytest_configure.
+        seed = self.config.getoption("randomly_seed", default=None)
+        if type(seed) is int:
+            self.replay_options = [f"--randomly-seed={seed}", "--randomly-dont-reorganize"]
+            if not self.config.getoption("randomly_reset_seed", default=True):
+                self.replay_options.append("--randomly-dont-reset-seed")
+            if self.verifier:
+                self.verifier.randomly = self.replay_options
+
+    def pytest_report_header(self):
+        if self.seed is not None:
+            return f"TraceFlow shuffle seed {self.seed}"
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, items):
+        if self.seed is not None:
+            shuffle(items, self.seed)
+
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item):
         self.count += 1
@@ -72,8 +98,11 @@ class Why:
             if self.monitor:
                 self.monitor.active = False
                 with self._diagnostic("state capture", stop=True):
-                    if self.state.advance(self.current, self.monitor.writes):
+                    changed = self.state.advance(self.current, self.monitor.writes)
+                    if changed or self.history is not None:
                         self.current.identify(item, self.sources)
+                    if self.history is not None:
+                        self.history.append(self.current)
             self.current = None
 
     @pytest.hookimpl(hookwrapper=True)
@@ -136,7 +165,7 @@ class Why:
                 change["suggestion"] = suggestion(change)
             candidates.append({
                 "test": earlier.public, "changes": resources,
-                "command": command(earlier, self.current),
+                "command": command(earlier, self.current, options=self.replay_options),
             })
         report = {
             "schema": "traceflow.why/1", "test": self.current.public, "failure": failure,
@@ -144,15 +173,27 @@ class Why:
             "candidates": candidates, "checks": [], "limits": sorted(limits),
             "capture": "local events" if self.monitor.tool is not None else "boundaries",
         }
-        self.pending.append((self.current, suspects, report))
+        if self.seed is not None:
+            report["shuffle_seed"] = self.seed
+        if self.replay_options:
+            report["randomly_seed"] = self.config.getoption("randomly_seed")
+        prefix = None
+        if self.history is not None:
+            prefix = tuple(t for t in self.history if t.public["outcome"] == "passed"
+                           and t.nodeid != self.current.nodeid)
+            if len(self.history) < self.count - 1:
+                report["limits"].append("64-test search window")
+            if len(prefix) != len(self.history):
+                report["limits"].append("non-passing or repeated target tests excluded")
+        self.pending.append((self.current, suspects, report, prefix))
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session, exitstatus):
         self._stop()
-        for test, suspects, report in self.pending:
+        for test, suspects, report, prefix in self.pending:
             if self.verifier and exitstatus == 1:
                 with self._diagnostic("verification"):
-                    self.verifier.verify(test, report["failure"], suspects, report)
+                    self.verifier.verify(test, report["failure"], suspects, report, prefix)
             with self._diagnostic("report output"):
                 page = save(self.directory, report)
                 self.messages.extend(describe(report, page))

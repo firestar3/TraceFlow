@@ -194,6 +194,107 @@ class TraceCommandTests(unittest.TestCase):
             self.assertIn(message, result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
+    def test_exact_timeline_nests_recursive_calls_and_marks_partial_runs(self):
+        self.write_script("""
+            def recurse(n):
+                if not n:
+                    raise KeyError("private-error")
+                recurse(n - 1)
+            def recover():
+                try:
+                    recurse(2)
+                except KeyError:
+                    pass
+            recover()
+        """)
+        for limit, count in [(10, 4), (2, 2)]:
+            result = self.cli("--max-calls", limit, "--speedscope", self.report, "--force", self.script)
+            self.assertNotIn("recurse()", result.stderr)
+            text = self.report.read_text(encoding="utf-8")
+            self.assertNotIn("private-", text)
+            data = json.loads(text)
+            self.assertEqual("(partial)" in data["name"], limit == 2)
+            profile, = data["profiles"]
+            self.assertEqual(profile["type"], "evented")
+            self.assertEqual(len(profile["events"]), 2 * count)
+            self.assertEqual([f["name"] for f in data["shared"]["frames"]], ["recover", "recurse"])
+            stack = []
+            last = profile["startValue"]
+            for event in profile["events"]:
+                self.assertGreaterEqual(event["at"], last)
+                last = event["at"]
+                if event["type"] == "O":
+                    stack.append(event["frame"])
+                else:
+                    self.assertEqual(stack.pop(), event["frame"])
+            self.assertFalse(stack)
+            self.assertLessEqual(last, profile["endValue"])
+        self.write_script("raise SystemExit(42)")
+        self.cli("--speedscope", self.report, "--force", self.script, status=42)
+        self.assertIn("(partial)", json.loads(self.report.read_text(encoding="utf-8"))["name"])
+
+    def test_extensionless_profile_script_keeps_its_arguments(self):
+        (self.root / "profile").write_text("import sys\nprint(*sys.argv[1:])", encoding="utf-8")
+        result = self.cli("profile", "--profile", "--threads", "--interval-ms", 5)
+        self.assertEqual(result.stdout, "--profile --threads --interval-ms 5\n")
+        self.assertNotIn("TraceFlow profile", result.stderr)
+
+    def test_sampled_cli_preserves_args_cwd_and_output_streams(self):
+        (self.project / "helper.py").write_text(
+            "import time\ndef lookup(key):\n    time.sleep(.20)\n    return key\n", encoding="utf-8")
+        self.write_script("""
+            import os, sys
+            from helper import lookup
+            os.chdir('my project')
+            if __name__ == '__main__':
+                print(lookup(sys.argv[1]), sys.argv[2])
+        """)
+        result = self.cli("--profile", "--json", self.report, "--html", "result.html",
+                          "--speedscope", "result.speed", "--interval-ms", 2,
+                          self.script.relative_to(self.root), "private-arg", "--threads")
+        self.assertEqual(result.stdout, "private-arg --threads\n")
+        self.assertIn("lookup (helper.py:3)", result.stderr)
+        data = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema"], "traceflow.profile/1")
+        self.assertFalse(data["incomplete"] or data["threads"])
+        self.assertTrue(data["samples"])
+        speed = json.loads((self.root / "result.speed").read_text(encoding="utf-8"))
+        self.assertEqual(data["frames"], speed["shared"]["frames"])
+        for path in [self.report, self.root / "result.html", self.root / "result.speed"]:
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("private-", text)
+            self.assertNotIn(self.root.as_posix(), text)
+        self.assertIn("Share before / after", self.cli("diff", self.report, self.report).stdout)
+        self.cli("diff", self.report, self.report, "--fail-on-extra-calls", 0, status=2)
+
+    def test_sampled_cli_preflights_all_outputs_and_limits(self):
+        self.write_script("print('executed')")
+        self.report.write_text("existing", encoding="utf-8")
+        for flags in (("--interval-ms", "inf"), ("--interval-ms", "nan"), ("--interval-ms", -1),
+                      ("--max-samples", 0), ("--speedscope", self.report),
+                      ("--speedscope", self.script, "--force"), ("--html", "a", "--speedscope", "a"),
+                      ("--root", self.root / "absent"), ("--json", "absent/result")):
+            with self.subTest(flags=flags):
+                result = self.cli("--profile", *flags, self.script, status=2)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.report.read_text(encoding="utf-8"), "existing")
+
+    def test_sampled_cli_exports_short_and_incomplete_runs(self):
+        self.write_script("raise SystemExit(19)")
+        result = self.cli("--profile", "--interval-ms", 60000, "--json", self.report, self.script, status=19)
+        self.assertIn("No project samples", result.stderr)
+        data = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertTrue(data["incomplete"])
+        self.assertFalse(data["samples"])
+        self.write_script("raise SystemExit(0)")
+        self.cli("--profile", "--force", "--json", self.report, self.script)
+        self.assertFalse(json.loads(self.report.read_text(encoding="utf-8"))["incomplete"])
+        self.cli("--demo", "--profile", "--json", self.report, "--max-samples", 2, "--force")
+        data = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertTrue(data["truncated"])
+        self.assertEqual(len(data["samples"]), 2)
+
     def test_invalid_options_and_unsafe_outputs_fail_before_execution(self):
         source = "print('executed')"
         self.write_script(source)
@@ -201,6 +302,8 @@ class TraceCommandTests(unittest.TestCase):
         for args in (
             (),
             ("missing.py",),
+            ("--threads", self.script),
+            ("--profile", "--max-calls", 10, self.script),
             ("--max-depth", -1, self.script),
             ("--max-calls", -1, self.script),
             ("--json", "trace.json", self.script),

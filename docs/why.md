@@ -42,6 +42,31 @@ python -m pytest --traceflow=why examples/shipping/promotion.py::test_with_clean
 
 Both tests should pass. Why leaves the first report in place.
 
+## Find a failing order
+
+In the development build, install `python -m pip install ".[pytest]"` from
+this checkout. Add `--traceflow-shuffle=auto` to try another order. To
+repeat a run, pass the printed seed with the same test selection.
+
+```bash
+python -m pytest --traceflow=why --traceflow-shuffle=auto
+python -m pytest --traceflow=why --traceflow-shuffle=42
+```
+
+Each seed ranks modules, parent groups and individual test IDs. Members of
+a class stay together, and selecting a subset preserves the relative order
+of the remaining IDs. TraceFlow leaves the application's random generator
+alone. Other plugins, nondeterministic collection and fixture scopes can
+still affect a run. Shuffling can change the order of side effects.
+
+Use a single worker. If you already use
+[pytest-randomly](https://github.com/pytest-dev/pytest-randomly), keep its
+shuffle and omit `--traceflow-shuffle`, or use `--randomly-dont-reorganize`.
+Why records the resolved pytest-randomly seed and uses it for verification
+with automatic reordering disabled. Avoid combining other order-changing
+plugins with replay. Why rejects a worker run whose selected tests or order
+changed.
+
 ## Decide whether to rerun
 
 Recording runs each test as pytest normally would. **Verification runs tests
@@ -62,12 +87,47 @@ where the package and your project are importable.
 | --- | --- | --- |
 | **Observed** | An earlier change survived cleanup and the failing test accessed that resource. | Inspect the write and use. Run verification when safe. |
 | **Order reproduced** | The failing test passed alone. The earlier test passed and the later test failed in the same phase with the same exception type and project file and line. Both passed in reverse. | Repeat the pair, try isolating the setting, then run the full suite again. |
+| **Sequence reproduced** | The target passed alone, failed at the same site after the reported tests and passed with them when run first. Every earlier test passed in both orders. | Review what the sequence leaves behind. It may include unnecessary steps. |
 | **Fails alone** | The same failure occurred without the earlier test. Why suppresses candidates. | Debug the failure site first. |
 | **Unconfirmed** | No matching read, no usable candidate, incomplete checks, a different failure or ambiguous order. | Inspect the recorded limits and actual check results. Keep the original order for multi-test interactions. |
 
 A reproduced pair identifies an order that triggered the failure once. It
 cannot prove which resource caused it or guarantee the next run will fail.
 Suggested fixes are guidance. TraceFlow never edits tests.
+
+## Narrow a failure with no obvious change
+
+When you can safely run tests again, use `--traceflow-bisect` with verification.
+The [cart example](../examples/cart_order.py) stores membership and delivery
+benefits inside an object. These changes escape shallow state tracking.
+The demonstration intentionally exits with status 1.
+
+```bash
+python -m pytest --traceflow=why --traceflow-verify --traceflow-bisect examples/cart_order.py
+```
+
+The reproducer needs `test_join`, `test_apply_benefits` and the failing
+`test_standard_delivery`, in that order. The tax and subtotal checks can
+be dropped. The report keeps the original positions of the remaining tests.
+
+Why first tries state-based pairs. If none is verified, it checks the
+passing tests from the last 64 executed tests followed by the target.
+When that reproduces the failure, it tries removing contiguous groups.
+If both sides are needed, it narrows one group at a time while keeping
+the other tests in order. It keeps a shorter sequence only after the
+same failure recurs. It reserves a process for a final check with the
+target first.
+Both approaches share the session's replay budget. With no eligible
+predecessors, a check of the target alone may still be useful.
+
+The search can miss a trigger outside the window or in a skipped or failing
+predecessor. A passing subset can hide another order dependency. An exhausted
+budget can leave extra steps in a valid reproducer. This is a bounded search
+for one working order. It cannot prove minimality or causality. For a large
+suite, narrow your selection before raising the process limit. Each process
+can run multiple tests. If it is safe to run more, try
+`--traceflow-max-replays=16`. See the [64-test simulation](../benchmarks/why/README.md#how-far-the-replay-budget-goes)
+for examples of how a larger budget affects the result.
 
 ## Control recording and cost
 
@@ -78,7 +138,9 @@ Suggested fixes are guidance. TraceFlow never edits tests.
 | `--traceflow-env KEY` | Watch only this environment key. Repeat for several keys. By default all environment names except `PYTEST_CURRENT_TEST` are eligible. |
 | `--traceflow-module NAME` | Watch globals in a loaded module or package prefix. Repeat to add more. The default is project modules under pytest's root, excluding common virtual environments and TraceFlow itself. |
 | `--traceflow-verify` | Allow fresh pytest runs after the suite. Use one worker, with `-n0` if using xdist. |
-| `--traceflow-max-replays N` | At most 9 child processes across the entire session. An immediate match normally takes three. |
+| `--traceflow-shuffle SEED` | Opt into a repeatable order with `auto` or an integer from 0 to 4,294,967,295. |
+| `--traceflow-bisect` | After unsuccessful pair checks, search for a reproducing sequence. Requires `--traceflow-verify`. |
+| `--traceflow-max-replays N` | Allow at most N child processes across the entire session. The default is 9. An immediate match normally takes three. |
 | `--traceflow-timeout SECONDS` | Stop waiting for one verification worker after 30 seconds. |
 | `--traceflow-github` | Print [GitHub Actions annotations and a job summary](ci.md#investigate-a-test-order-failure). |
 
@@ -124,6 +186,12 @@ can still print private data. Review reports before sharing them.
 
 The JSON document has a `schema` of `traceflow.why/1`. Use `verdict`,
 `failure`, `candidates`, `checks`, `capture` and `limits` for automation.
+The optional `shuffle_seed` and `randomly_seed` record the respective seeds.
+The `sequence reproduced` verdict adds `sequence.tests`, `sequence.searched`
+and `sequence.command`. The command is omitted as a null value if a test
+ID needs quoting or the command is too long. In `checks`, `positions`
+refer to original test numbers. Changes listed in `candidates` are observations
+and can be empty even when a sequence was reproduced.
 These documents are separate from the call recordings read by `traceflow diff`.
 A diagnostic or report-writing error is reported separately and leaves the
 original pytest status intact.

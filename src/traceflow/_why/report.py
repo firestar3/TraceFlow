@@ -56,7 +56,16 @@ def _location(site):
 def describe(report, page):
     failure, verdict = report["failure"], report["verdict"]
     yield f"TraceFlow Why · {verdict} · {report['test']['name']}"
-    if verdict in ("order reproduced", "observed"):
+    if verdict == "sequence reproduced":
+        sequence = report["sequence"]
+        tests = sequence["tests"]
+        yield f"  Reproduced after {len(tests)} of {sequence['searched']} earlier passing tests"
+        for test in tests:
+            yield f"  #{test['order']}  {test['name']}"
+        if sequence["command"]:
+            yield "  From the project root, in a disposable environment"
+            yield "  " + sequence["command"]
+    elif verdict in ("order reproduced", "observed"):
         candidate = report["candidates"][0]
         change = candidate["changes"][0]
         write, read = change["write"], change["read"]
@@ -75,7 +84,7 @@ def describe(report, page):
             yield "  " + candidate["command"]
         yield "  Try      " + change["suggestion"]
     elif verdict == "unconfirmed":
-        yield "  No verified pair. See the report for observations and checks."
+        yield "  No order verified. See the report for observations and checks."
     yield f"  Failure  {_location(failure['site'])} · {failure['phase']}"
     yield f"  Report   {page}"
 
@@ -89,6 +98,10 @@ def github(report, summary):
     details = f"TraceFlow Why · {report['verdict']} · {report['test']['name']}"
     if report["verdict"] == "order reproduced":
         details += " after " + report["candidates"][0]["test"]["name"]
+    elif report["verdict"] == "sequence reproduced":
+        details += " after " + " → ".join(t["name"] for t in report["sequence"]["tests"])
+    if "shuffle_seed" in report:
+        details += f" · --traceflow-shuffle={report['shuffle_seed']}"
     if summary:
         with open(summary, "a", encoding="utf-8") as stream:
             stream.write("\n<pre>" + html.escape(details + "\n" + _location(site)) + "</pre>\n")

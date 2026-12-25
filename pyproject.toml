@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "traceflow-py"
-version = "2.0.0"
-description = "Investigate pytest order failures, trace Python calls and compare performance in CI with offline HTML reports."
+version = "2.1.0.dev0"
+description = "Find pytest order dependencies and Python performance bottlenecks with call traces, flame graphs and CI comparisons."
 readme = "README.md"
 license = { text = "MIT License" }
 requires-python = ">=3.7"
@@ -27,6 +27,8 @@ keywords = [
     "pytest",
     "performance-regression",
     "flaky-tests",
+    "flame-graph",
+    "speedscope",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -66,5 +68,5 @@ Documentation = "https://github.com/Firestar3/TraceFlow#readme"
 where = ["src"]
 
 [tool.setuptools.package-data]
-traceflow = ["_report.html"]
+traceflow = ["_report.html", "_profile.html"]
 "traceflow._why" = ["report.html"]

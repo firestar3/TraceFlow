@@ -18,15 +18,18 @@ def _label(value):
     return isinstance(value, str) and value.isprintable() and bool(value.strip())
 
 
-def _validate_call(call, stack_size):
-    if not isinstance(call, dict):
-        raise ValueError("expected a call object")
-    filename = call.get("filename")
+def _check_symbol(filename, name):
     if (not _label(filename) or "\\" in filename or filename[1:2] == ":" or
             any(part in ("", ".", "..") for part in filename.split("/"))):
         raise ValueError("expected a relative filename")
-    if not _label(call.get("name")):
+    if not _label(name):
         raise ValueError("invalid function name")
+
+
+def _validate_call(call, stack_size):
+    if not isinstance(call, dict):
+        raise ValueError("expected a call object")
+    _check_symbol(call.get("filename"), call.get("name"))
     if type(call.get("lineno")) is not int or call["lineno"] < 1:
         raise ValueError("invalid lineno")
     if type(call.get("depth")) is not int or not 0 <= call["depth"] <= stack_size:
@@ -57,15 +60,26 @@ def _summarize(path, side):
         raise ValueError(f"cannot read {side} report") from None
     except (ValueError, RecursionError):
         raise ValueError(f"invalid JSON in {side} report") from None
+    profile = isinstance(data, dict) and data.get("schema") == "traceflow.profile/1"
     if (not isinstance(data, dict) or not isinstance(data.get("title", ""), str) or
-            not isinstance(data.get("calls"), list) or
+            (not profile and not isinstance(data.get("calls"), list)) or
             not isinstance(data.get("truncated"), bool) or
             not isinstance(data.get("incomplete", False), bool)):
         raise ValueError(f"invalid {side} report: expected TraceFlow JSON")
     if data["truncated"]:
+        if profile:
+            raise ValueError(f"{side} profile is truncated. Check recording limits and rerun.")
         raise ValueError(f"{side} report is truncated; rerun with a higher --max-calls")
     if data.get("incomplete"):
         raise ValueError(f"{side} report is incomplete")
+    if profile:
+        from ._profile_diff import summarize
+        try:
+            for frame in data["frames"]:
+                _check_symbol(frame["file"], frame["name"])
+            return summarize(data)
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise ValueError(f"invalid {side} profile: check frames, stacks and sample timings") from error
 
     totals = {"calls": len(data["calls"]), "duration_ms": Decimal(0), "exceptions": 0}
     functions = defaultdict(_stats)
@@ -123,6 +137,13 @@ def compare(before_path, after_path, *, max_extra_calls=None, max_extra_ms=None)
         max_extra_ms = Decimal(str(max_extra_ms))
     before, old, old_callers = _summarize(before_path, "before")
     after, new, new_callers = _summarize(after_path, "after")
+    if "samples" in before or "samples" in after:
+        if "samples" not in before or "samples" not in after:
+            raise ValueError("cannot mix exact call traces and sampled profiles")
+        if max_extra_calls is not None:
+            raise ValueError("--fail-on-extra-calls requires exact call traces")
+        from ._profile_diff import compare_profiles
+        return compare_profiles(before, after, old, new, old_callers, new_callers, max_extra_ms)
     if (max_extra_calls is not None or max_extra_ms is not None) and (not old or not new):
         raise ValueError("cannot check limits with an empty trace")
 

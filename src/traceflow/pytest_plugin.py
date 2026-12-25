@@ -16,6 +16,16 @@ def _positive(value):
     return limit
 
 
+def _seed(value):
+    if value == "auto":
+        import secrets
+        return secrets.randbits(32)
+    seed = int(value)
+    if not 0 <= seed < 2**32:
+        raise ValueError("expected auto or an integer from 0 to 4294967295")
+    return seed
+
+
 def pytest_addoption(parser):
     group = parser.getgroup("traceflow")
     group.addoption(
@@ -33,6 +43,14 @@ def pytest_addoption(parser):
     group.addoption(
         "--traceflow-verify", action="store_true",
         help="With why, rerun selected tests in fresh interpreters. Tests can have side effects.",
+    )
+    group.addoption(
+        "--traceflow-shuffle", type=_seed, default=None, metavar="SEED",
+        help="With why, shuffle test groups using a 32-bit integer seed or auto",
+    )
+    group.addoption(
+        "--traceflow-bisect", action="store_true",
+        help="With why and --traceflow-verify, search the last 64 tests for a reproducing order",
     )
     group.addoption(
         "--traceflow-max-replays", type=_positive, default=None, metavar="N",
@@ -58,17 +76,25 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     mode = config.getoption("traceflow")
-    why_options = ("verify", "github", "module", "env", "max_replays", "timeout")
-    if mode != "why" and any(config.getoption("traceflow_" + key) for key in why_options):
+    shuffle = config.getoption("traceflow_shuffle") is not None
+    why_options = ("verify", "bisect", "github", "module", "env", "max_replays", "timeout")
+    if mode != "why" and (shuffle or any(config.getoption("traceflow_" + key) for key in why_options)):
         raise pytest.UsageError("TraceFlow order diagnostics require --traceflow=why")
     if mode:
         if not hasattr(pytest, "StashKey"):
             raise pytest.UsageError("TraceFlow reports require pytest 7 or later")
         if mode == "why":
             from ._why.plugin import Why
-            if config.getoption("traceflow_verify") and (
-                    getattr(config.option, "numprocesses", None) or hasattr(config, "workerinput")):
+            verify = config.getoption("traceflow_verify")
+            if config.getoption("traceflow_bisect") and not verify:
+                raise pytest.UsageError("--traceflow-bisect requires --traceflow-verify. Tests will run again.")
+            distributed = getattr(config.option, "numprocesses", None) or hasattr(config, "workerinput")
+            if verify and distributed:
                 raise pytest.UsageError("TraceFlow verification needs a single worker. Use -n0.")
+            if shuffle and distributed:
+                raise pytest.UsageError("TraceFlow shuffling needs a single worker. Use -n0.")
+            if shuffle and config.getoption("randomly_reorganize", default=False):
+                raise pytest.UsageError("Choose one shuffler. Omit --traceflow-shuffle or use --randomly-dont-reorganize.")
             config.pluginmanager.register(Why(config), "traceflow-why")
         else:
             config.pluginmanager.register(_Reports(config), "traceflow-reports")

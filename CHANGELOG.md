@@ -1,5 +1,18 @@
 # TraceFlow releases
 
+## Unreleased
+
+- `traceflow --profile` samples Python stacks and reports hot lines, callers and
+  worker threads. Use `traceflow.profiling.Profiler` to measure a block.
+- `--speedscope FILE` exports exact call events or sampled stacks. The
+  existing exact call JSON format is unchanged.
+- `traceflow diff` compares sampled self time and time share, including
+  per-function millisecond budgets. Count budgets still require exact traces.
+- Why can try a repeatable test order with `--traceflow-shuffle=auto`.
+  With `--traceflow-verify --traceflow-bisect` it searches for a reproducing
+  sequence, including changes outside its state tracking. Verification
+  preserves pytest-randomly's seed when the plugin is active.
+
 ## 2.0.0 · December 25, 2026
 
 **Which earlier test changed the result?** Run the suite with TraceFlow Why

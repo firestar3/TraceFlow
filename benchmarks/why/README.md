@@ -42,6 +42,51 @@ checks test order, failure phase, exception type, project file and line.
 It does not establish which specific value caused the failure. There was
 no timed study with developers or comparison of human debugging speed.
 
+## Search with no matching state
+
+The development build adds two opt-in modes. In `bisect` the runner filters
+environment and module tracking to names absent from the projects. The known
+changes are hidden. Each original earlier test runs once in each of three
+positions alongside the two unrelated passing tests, followed by the same
+affected test. For every order, run verification once with and once without
+`--traceflow-bisect`. A pass requires the exact earlier test, the same failure
+site, a successful target-first control and at most nine verification processes.
+
+Local results on Windows, CPython 3.10.5, pytest 9.2.0 and six 1.17.0 follow.
+
+| Case | Result |
+| --- | --- |
+| Filtered state with pair checks only | 60 of 60 orders unconfirmed, with no candidates |
+| Same orders with search enabled | 60 of 60 correctly reduced to the original earlier test |
+| Replays needed | 5 each for positions 1 and 3, 6 each for position 2 |
+| `bisect-controls` with independent failures | 20 of 20 failed alone, zero reproduced verdicts |
+
+The 60 placements reuse the original 20 affected tests. The independent
+failures reuse the four constructed controls in each project. These checks
+measure the benefit of searching when evidence is missing. They do not
+estimate performance on arbitrary flaky suites.
+
+## How far the replay budget goes
+
+The [order tests](../../tests/test_why_order.py) also simulate a full
+64-test window with a deterministic failure. Every required predecessor
+must be present. Other tests have no effect. Three replays cover the
+target alone, the full order and the target-first check. There are no
+state-based candidate pairs or other failures sharing the budget.
+
+| Required predecessors | Positions checked | Replay budget | Longest verified sequence before the target |
+| --- | ---: | ---: | ---: |
+| One | 64 | 9 | 6 |
+| One | 64 | 13 | 1 |
+| Two | 2,016 | 16 | 6 |
+| Two | 2,016 | 24 | 2 |
+
+These are simulated checks of the search algorithm. A real suite can have
+multiple causes, unstable outcomes or interactions that mask a failure.
+Narrow the selection first. If the report shows `replay budget` and more
+reruns are safe, try `--traceflow-max-replays=16` with verification and
+bisection. The limit covers all failures in the session.
+
 ## Run in a disposable environment
 
 Use an isolated runner with no secrets and a fresh Python 3.10 environment.
@@ -74,6 +119,7 @@ for name, case in cases.items():
 
 ```bash
 python benchmarks/why/validate.py subjects --output results.json
+python benchmarks/why/validate.py subjects --mode bisect --mode bisect-controls --output search.json
 ```
 
 Select a subset with `--project accessify --mode mixed`. Use

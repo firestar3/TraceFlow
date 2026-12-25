@@ -21,7 +21,25 @@ def _function(row):
     return f"{row['filename']}:{row['name']}()"
 
 
-def _lines(result, limit):
+def _profile_lines(result, limit):
+    before, after = result["before"], result["after"]
+    yield (f"Samples {before['samples']} -> {after['samples']}"
+           f"  |  Sampled time {before['sampled_ms']:.3f} -> {after['sampled_ms']:.3f} ms")
+    yield from result["warnings"]
+    yield " Before ms   After ms   Delta ms   Share before / after  Function"
+    for row in result["functions"][:limit]:
+        old, new = row["before"], row["after"]
+        label = _function(row)
+        if row["regressions"]:
+            label += " [over limit: self_ms]"
+        yield (f"{old['self_ms']:10.3f} {new['self_ms']:10.3f} {row['delta_ms']:+10.3f}"
+               f"   {old['share_pct']:9.1f}% / {new['share_pct']:5.1f}%  {label}")
+        caller = row["caller"]
+        if caller:
+            yield f"    +{caller['extra_self_ms']:.3f} ms from {_function(caller)}"
+
+
+def _exact_lines(result, limit):
     yield _summary(result)
     rows = result["functions"]
     if not rows:
@@ -46,6 +64,14 @@ def _lines(result, limit):
         caller = row["caller"]
         if caller:
             yield f"    +{caller['extra_calls']} calls from {_function(caller)}"
+
+
+def _lines(result, limit):
+    rows = result["functions"]
+    if result.get("schema") == "traceflow.profile-diff/1":
+        yield from _profile_lines(result, limit)
+    else:
+        yield from _exact_lines(result, limit)
     if len(rows) > limit:
         yield f"Showing {limit} of {len(rows)} functions. Use --json for all rows."
     if result["failed"]:
@@ -56,13 +82,13 @@ def _lines(result, limit):
 def main(argv):
     parser = argparse.ArgumentParser(
         prog="traceflow diff", allow_abbrev=False,
-        description="Compare two saved TraceFlow JSON reports without running code.",
+        description="Compare two exact traces or two sampled profiles from TraceFlow JSON.",
         epilog="Exit 0 for success, 1 if any function exceeds a limit, 2 for invalid input.",
     )
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--fail-on-extra-calls", type=int, metavar="N",
-                        help="allow up to N additional calls per function")
+                        help="allow up to N additional calls per function (exact traces only)")
     parser.add_argument("--fail-on-extra-ms", type=float, metavar="MS",
                         help="allow up to MS additional milliseconds of self time per function")
     parser.add_argument("--limit", type=_positive, metavar="N", default=20,
