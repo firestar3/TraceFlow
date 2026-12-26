@@ -45,8 +45,14 @@ no timed study with developers or comparison of human debugging speed.
 ## Search with no matching state
 
 TraceFlow 2.1 adds two opt-in modes. In `bisect` the runner filters
-environment and module tracking to names absent from the projects. The known
-changes are hidden. Each original earlier test runs once in each of three
+environment and module tracking to names absent from the projects.
+In config-better, the earlier test also sets `sys.platform` to `win32`.
+On Linux this leaves a second clue visible to process tracking. For the
+hidden-state cases only, a fixture in the disposable copy restores the
+original platform after each test. The XDG variables still leak and cause
+the upstream failure. Baseline and ordinary pair checks run unchanged.
+
+Each original earlier test runs once in each of three
 positions alongside the two unrelated passing tests, followed by the same
 affected test. For every order, run verification once with and once without
 `--traceflow-bisect`. A pass requires the exact earlier test, the same failure

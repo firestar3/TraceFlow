@@ -5,6 +5,7 @@ import sys
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import dataclass
+from functools import wraps
 
 from traceflow import watch, watch_block, watch_class
 
@@ -77,6 +78,55 @@ class WatchTests(unittest.TestCase):
             self.assertTrue(login("secret1", token="secret3"))
         self.assertNotIn("secret", output.getvalue())
         self.assertIn("other", output.getvalue())
+
+    def test_wrapper_masks_variadic_locals_after_changes(self):
+        def login(password, other=0):
+            return password, other
+
+        @watch(mask_args=["password"], track_vars=True, track_return=False)
+        @wraps(login)
+        def wrapper(*values, **options):
+            if values:
+                values += (42,)
+            else:
+                options["other"] = 42
+            return login(*values, **options)
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(wrapper("secret-one"), ("secret-one", 42))
+            self.assertEqual(wrapper(password="secret-two"), ("secret-two", 42))
+        self.assertNotIn("secret", output.getvalue())
+        self.assertIn("other", output.getvalue())
+
+    def test_wrapper_masks_renamed_positional_parameters(self):
+        def login(password):
+            return password
+
+        @watch(mask_args=["password"], track_vars=True, track_return=False)
+        @wraps(login)
+        def wrapper(value):
+            value = value.strip()
+            return login(value)
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(wrapper(" secret "), "secret")
+        self.assertNotIn("secret", output.getvalue())
+
+    def test_async_wrapper_masks_keyword_locals_after_resume(self):
+        async def login(password, *, retry=False):
+            return password, retry
+
+        @watch(mask_args=["password"], track_vars=["options"], track_return=False)
+        @wraps(login)
+        async def wrapper(**options):
+            await asyncio.sleep(0)
+            options["retry"] = True
+            return await login(**options)
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(asyncio.run(wrapper(password="secret")), ("secret", True))
+        self.assertNotIn("secret", output.getvalue())
+        self.assertIn("'retry': True", output.getvalue())
 
     def test_repr_failure_preserves_result_and_does_not_unmask_arguments(self):
         class Broken:

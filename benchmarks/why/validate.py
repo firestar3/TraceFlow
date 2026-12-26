@@ -45,9 +45,23 @@ def test_key():
 def test_divide():
     1 / 0
 """
+RESTORE_PLATFORM = """
+import sys
+
+import pytest
+
+PLATFORM = sys.platform
+
+@pytest.fixture(autouse=True)
+def restore_platform():
+    try:
+        yield
+    finally:
+        sys.platform = PLATFORM
+"""
 
 
-def invoke(project, nodes, expected, verify=False, controls=False, mixed=False, extra=()):
+def invoke(project, nodes, expected, verify=False, controls=False, mixed=False, hidden=False, search=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "project"
         shutil.copytree(project, dest, ignore=shutil.ignore_patterns(
@@ -59,6 +73,9 @@ def invoke(project, nodes, expected, verify=False, controls=False, mixed=False, 
         if mixed:
             with (dest / "test_tf_noise.py").open("x", encoding="utf-8") as stream:
                 stream.write(NOISE)
+        if hidden and project.name == "config-better":
+            with (dest / "conftest.py").open("x", encoding="utf-8") as stream:
+                stream.write(RESTORE_PLATFORM)
         keep = ("SYSTEMROOT", "WINDIR", "PATH", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
                 "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "PYTHONPATH")
         env = {k: os.environ[k] for k in keep if k in os.environ}
@@ -68,8 +85,12 @@ def invoke(project, nodes, expected, verify=False, controls=False, mixed=False, 
                 "--rootdir=.", "--confcutdir=.", "--tb=short", "--disable-warnings"]
         if verify:
             args.extend(["-p", "traceflow.pytest_plugin", "--traceflow=why", "--traceflow-verify"])
+        if hidden:
+            args.extend(["--traceflow-env=TF_ABSENT", "--traceflow-module=tf_absent"])
+        if search:
+            args.append("--traceflow-bisect")
         started = time.monotonic()
-        run = subprocess.run(args + list(extra) + nodes, check=False, cwd=dest, env=env, capture_output=True, timeout=180,
+        run = subprocess.run(args + nodes, check=False, cwd=dest, env=env, capture_output=True, timeout=180,
                              encoding="utf-8", errors="replace")
         elapsed = round(time.monotonic() - started, 3)
         pattern = "...F" if mixed else ".F"
@@ -90,20 +111,18 @@ def exercise(job):
     row = {"project": name, "mode": mode}
     if victim:
         row["affected"] = victim
-    # Hide the known changes so the pair heuristic gets no state evidence.
-    filters = ["--traceflow-env=TF_ABSENT", "--traceflow-module=tf_absent"]
-    search = filters + ["--traceflow-bisect"]
     if mode in ("controls", "bisect-controls"):
-        extra = search if mode == "bisect-controls" else ()
-        reports, row["seconds"] = invoke(project, [earlier, "test_tf_controls.py"], 1, True, True, extra=extra)
+        search = mode == "bisect-controls"
+        reports, row["seconds"] = invoke(project, [earlier, "test_tf_controls.py"], 1, True, True,
+                                         hidden=search, search=search)
         row["verdicts"] = [r["verdict"] for r in reports]
         row["ok"] = all(r["verdict"] == "fails alone" and not r["candidates"] for r in reports)
     elif mode == "bisect":
         nodes = ["test_tf_noise.py::test_set_flag", "test_tf_noise.py::test_set_other_flag", victim]
         nodes.insert(position - 1, earlier)
         row["position"] = position
-        plain, row["pair_seconds"] = invoke(project, nodes, 1, True, mixed=True, extra=filters)
-        found, row["seconds"] = invoke(project, nodes, 1, True, mixed=True, extra=search)
+        plain, row["pair_seconds"] = invoke(project, nodes, 1, True, mixed=True, hidden=True)
+        found, row["seconds"] = invoke(project, nodes, 1, True, mixed=True, hidden=True, search=True)
         report = found[0]
         row.update(without_search=plain[0]["verdict"], verdict=report["verdict"],
                    sequence=[t["name"] for t in report.get("sequence", {}).get("tests", [])],

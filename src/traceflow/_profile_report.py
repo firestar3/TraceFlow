@@ -66,8 +66,11 @@ def render_timeline(title, recording, incomplete=False):
 
 def render_speedscope(data):
     by_thread = defaultdict(list)
-    for sample in data["samples"]:
-        by_thread[sample["thread"]].append(sample)
+    if data["threads"]:
+        for sample in data["samples"]:
+            by_thread[sample["thread"]].append(sample)
+    else:
+        by_thread[0] = data["samples"]
     profiles = []
     title = data["title"]
     if data["incomplete"] or data["truncated"]:

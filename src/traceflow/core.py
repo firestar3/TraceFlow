@@ -105,6 +105,33 @@ def _keyword_binder(signature):
     return bind
 
 
+def _frame_masks(code, signature, masked, bound_method):
+    """Map the exposed signature to the arguments of the executing wrapper."""
+    names = code.co_varnames
+    end = code.co_argcount + code.co_kwonlyargcount
+    varargs = bool(code.co_flags & inspect.CO_VARARGS)
+    keywords = names[end + varargs] if code.co_flags & inspect.CO_VARKEYWORDS else None
+    if signature is None:
+        return set(names[:end + varargs + (keywords is not None)]) | masked, keywords
+
+    hidden = masked.copy()
+    index = int(bound_method)
+    for param in signature.parameters.values():
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            if param.name in masked:
+                if index < code.co_argcount:
+                    hidden.add(names[index])
+                elif varargs:
+                    hidden.add(names[end])
+            index += 1
+        elif param.name in masked:
+            if param.kind is inspect.Parameter.VAR_POSITIONAL and varargs:
+                hidden.add(names[end])
+            elif param.kind is inspect.Parameter.VAR_KEYWORD and keywords:
+                hidden.add(keywords)
+    return hidden, keywords
+
+
 def watch(
     func=None, *, track_time=True, truncate_len=50, max_depth=None,
     export_path=None, track_vars=False, capture_prints=False, track_memory=False,
@@ -193,12 +220,12 @@ def watch(
             s = s[:truncate_len - 3] + "..."
         return s
 
-    def _format_arg(name, value):
+    def _format_arg(name, value, *, keyword_locals=None):
         if name in mask_set:
             return "***"
-        if mask_set and signature is not None and isinstance(value, dict):
-            param = signature.parameters.get(name)
-            if param is not None and param.kind is inspect.Parameter.VAR_KEYWORD:
+        if mask_set and isinstance(value, dict):
+            param = signature.parameters.get(name) if signature is not None else None
+            if name == keyword_locals or (param is not None and param.kind is inspect.Parameter.VAR_KEYWORD):
                 value = {k: "***" if k in mask_set else v for k, v in value.items()}
         return _get_repr(value)
 
@@ -236,6 +263,9 @@ def watch(
         """Create a sys.settrace local tracer for variable state tracking."""
         var_prefix = continuation(depth + 1)
         prev_locals = [None]
+        hidden, keywords = mask_set, None
+        if mask_set and hasattr(func, "__code__"):
+            hidden, keywords = _frame_masks(func.__code__, signature, mask_set, inspect.ismethod(func))
 
         var_filter = None
         if isinstance(track_vars, list):
@@ -249,7 +279,7 @@ def watch(
                         continue
                     if var_filter is not None and k not in var_filter:
                         continue
-                    current[k] = _format_arg(k, v)
+                    current[k] = "***" if k in hidden else _format_arg(k, v, keyword_locals=keywords)
 
                 if prev_locals[0] is None:
                     # First line event — capture parameters as baseline, don't log them

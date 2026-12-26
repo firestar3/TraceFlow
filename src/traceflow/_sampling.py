@@ -142,7 +142,7 @@ class Sampler:
                 self.limits.add("stack depth limit")
         return tuple(reversed(stack)), line
 
-    def report(self, title, incomplete):
+    def report(self, title, incomplete, *, copy_samples=True):
         return {
             "schema": "traceflow.profile/1", "title": label(title),
             **observation_stats(self.samples, threads=self.threads),
@@ -152,5 +152,5 @@ class Sampler:
             "frames": [{"name": label(name), "file": label(path), "line": line}
                        for name, path, line in self.frames],
             "stacks": [list(stack) for stack in self.stacks],
-            "samples": [sample.copy() for sample in self.samples],
+            "samples": [sample.copy() for sample in self.samples] if copy_samples else self.samples,
         }

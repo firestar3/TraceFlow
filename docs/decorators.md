@@ -436,7 +436,10 @@ greet(name='Aarav', greeting='Hey', punctuation='!!')
 ## 14. Data Masking (Security)
 
 Pass a list of names to `mask_args` to replace matching parameters and individual
-`**kwargs` keys with `***`. If TraceFlow can't match values to parameter names,
+`**kwargs` keys with `***`. During variable tracking, TraceFlow also checks
+the arguments of wrappers that use `functools.wraps`. A wrapper's `*args`
+tuple stays hidden when it can contain a masked positional argument.
+If TraceFlow can't match values to parameter names,
 it hides all supplied argument values when masking is enabled. Set `track_return=False`
 to hide the result. Prints, exception messages, copies in other variables and nested
 data may still contain sensitive values.

@@ -71,18 +71,21 @@ class Profiler:
 
     def report(self, title="Python profile"):
         """Return a detached, JSON-compatible snapshot of the last completed block."""
+        return self._report(title, copy_samples=True)
+
+    def _report(self, title, *, copy_samples=False):
         with self._state:
             if self._active or self._sampler is None:
                 raise RuntimeError("finish a profiling block before reading a report")
             sampler, incomplete = self._sampler, self._incomplete
-        return sampler.report(title, incomplete)
+        return sampler.report(title, incomplete, copy_samples=copy_samples)
 
     def to_html(self, title="Python profile"):
         """Return a standalone interactive flame graph."""
         from ._profile_report import render_html
-        return render_html(self.report(title))
+        return render_html(self._report(title))
 
     def to_speedscope(self, title="Python profile"):
         """Return Speedscope JSON with a separate sampled profile per thread."""
         from ._profile_report import render_speedscope
-        return render_speedscope(self.report(title))
+        return render_speedscope(self._report(title))

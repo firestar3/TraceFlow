@@ -16,6 +16,7 @@ _MAX_BINDINGS = 4096
 _MAX_CHANGES = 256
 _MAX_MEMBERS = 64
 _MISSING = object()
+_CLASS_DICT = type.__dict__["__dict__"].__get__
 _CACHE = type(functools.lru_cache()(lambda: None))
 _IGNORED = frozenset((
     "__builtins__", "__cached__", "__doc__", "__loader__", "__spec__",
@@ -157,6 +158,7 @@ class State:
         self.changes = {}
         self.namespaces = {}
         self.bindings = {}
+        self.module_classes = {}
         self.module_count = -1
         self.discover()
         self.initial = self.last = self.snapshot()
@@ -166,30 +168,57 @@ class State:
             return
         self.module_count = len(sys.modules)
         for name, module in sys.modules.copy().items():
-            if type(module) is not types.ModuleType or type(name) is not str:
+            if type(module) is not types.ModuleType or type(name) is not str or name in self.module_classes:
                 continue
             if self.prefixes:
                 if not any(name == p or name.startswith(p + ".") for p in self.prefixes):
                     continue
             elif name == "traceflow" or name.startswith("traceflow."):
                 continue
-            space = vars(module)
-            filename = space.get("__file__")
-            if not self.prefixes and (type(filename) is not str or not self.sources.relative(filename)):
-                continue
-            if name in self.namespaces and self.namespaces[name]() is module:
-                continue
-            if not self._add(name, module):
+            if self._eligible(module) and not self._register(name, module):
                 break
-            for key, value in list(space.items()):
-                if type(key) is not str or not issubclass(type(value), type):
+
+    def _eligible(self, module):
+        if type(module) is not types.ModuleType:
+            return False
+        filename = vars(module).get("__file__")
+        return bool(self.prefixes or (type(filename) is str and self.sources.relative(filename)))
+
+    def _register(self, name, module):
+        if not self._add(name, module):
+            return False
+        classes = self.module_classes[name] = []
+        for key, value in list(islice(vars(module).items(), _MAX_BINDINGS)):
+            if type(key) is not str or not key.isidentifier() or not issubclass(type(value), type):
+                continue
+            owner = _CLASS_DICT(value).get("__module__")
+            if type(owner) is str and owner == name:
+                prefix = name + "." + key
+                if prefix in self.module_classes:
                     continue
-                members = type.__getattribute__(value, "__dict__")
-                if members.get("__module__") == name and not self._add(name + "." + key, value):
-                    return
+                if not self._add(prefix, value):
+                    return False
+                classes.append(prefix)
+        return True
+
+    def _refresh_modules(self):
+        for name, classes in self.module_classes.items():
+            module = sys.modules.get(name)
+            ref = self.namespaces[name]
+            if ref is not None and module is not None and ref() is module:
+                continue
+            if ref is not None:
+                for prefix in classes:
+                    if prefix not in self.module_classes:
+                        del self.namespaces[prefix], self.bindings[prefix]
+                classes.clear()
+                self.namespaces[name] = None
+                del self.bindings[name]
+            if self._eligible(module):
+                self._register(name, module)
 
     def _add(self, name, obj):
-        if len(self.namespaces) >= _MAX_NAMESPACES:
+        if name not in self.namespaces and len(self.namespaces) >= _MAX_NAMESPACES:
             self.limits.add("namespace limit")
             return False
         self.namespaces[name] = weakref.ref(obj)
@@ -198,12 +227,12 @@ class State:
 
     def spaces(self):
         for name, ref in self.namespaces.items():
-            obj = ref()
+            obj = ref() if ref is not None else None
             if obj is not None:
                 if type(obj) is types.ModuleType:
                     yield "global", name, vars(obj)
                 else:
-                    yield "class", name, type.__getattribute__(obj, "__dict__")
+                    yield "class", name, _CLASS_DICT(obj)
 
     def snapshot(self):
         state = self.environment.snapshot()
@@ -235,12 +264,13 @@ class State:
                     prefix, attr = key[1].rsplit(".", 1)
                     owner = self.namespaces[prefix]()
                     if owner is not None:
-                        space = vars(owner) if type(owner) is types.ModuleType else type.__getattribute__(owner, "__dict__")
+                        space = vars(owner) if type(owner) is types.ModuleType else _CLASS_DICT(owner)
                         if issubclass(type(space.get(attr)), module.NonCallableMock):
                             return "mock"
         return key[0]
 
     def advance(self, test, writes):
+        self._refresh_modules()
         new = ()
         if len(sys.modules) != self.module_count:
             previous_names = set(self.namespaces)

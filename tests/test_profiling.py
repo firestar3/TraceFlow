@@ -280,6 +280,23 @@ class ProfileTests(unittest.TestCase):
         self.assertNotIn("private", profiler.to_html())
         self.assertFalse(profiler._sampler.worker.is_alive())
 
+    def test_report_mutations_cannot_change_future_exports(self):
+        with Profiler(ROOT, interval_ms=1, max_samples=2) as profile:
+            profile._sampler.worker.join(timeout=3)
+        saved = profile.report()
+        self.assertTrue(saved["samples"])
+        html = profile.to_html()
+        timeline = profile.to_speedscope()
+        for _ in range(2):
+            snapshot = profile.report()
+            snapshot["samples"][0]["weight_us"] = 0
+            snapshot["frames"][0]["name"] = "overwritten"
+            snapshot["stacks"][0].clear()
+            snapshot["warnings"].append("extra")
+            self.assertEqual(profile.to_html(), html)
+            self.assertEqual(profile.to_speedscope(), timeline)
+            self.assertEqual(profile.report(), saved)
+
     def test_denied_observer_does_not_stop_program(self):
         completed = []
         denied = patch.object(sys, "_current_frames", side_effect=RuntimeError("private policy"))

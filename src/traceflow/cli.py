@@ -124,7 +124,7 @@ def _profile_output(opts, script, recording, incomplete):
 
     from . import _profile_report
 
-    data = recording.report("Checkout demo" if opts.demo else script.name)
+    data = recording._report("Checkout demo" if opts.demo else script.name)
     for line in _profile_report.summary(data):
         _say(line)
     if opts.html:

@@ -36,6 +36,68 @@ class StateTests(unittest.TestCase):
     def track(self):
         return State(self.sources, [self.name], ["TF_STATE_EXAMPLE"])
 
+    def test_module_swap_tracks_new_bindings_and_retires_old_classes(self):
+        self.module.flag = 1
+        self.module.Options.limit = 10
+        state = self.track()
+        replacement = types.ModuleType(self.name)
+        replacement.flag = 2
+        replacement.Options = type("Options", (), {"__module__": self.name, "limit": 20})
+        sys.modules[self.name] = replacement
+        with mock.patch.object(state, "discover", wraps=state.discover) as discover:
+            self.assertTrue(state.advance(test_ref(1), {}))
+            discover.assert_not_called()
+        self.assertIn(("global", self.name + ".flag"), state.changes)
+        key = ("class", self.name + ".Options.limit")
+        self.assertEqual(state.changes[key].action, "changed")
+        self.module.Options.limit = 11
+        self.assertFalse(state.advance(test_ref(2), {}))
+        replacement.Options.limit = 30
+        self.assertTrue(state.advance(test_ref(3), {}))
+        self.assertEqual(state.changes[key].test.public["order"], 3)
+        self.module.Options.limit = 10
+        sys.modules[self.name] = self.module
+        state.advance(test_ref(4), {})
+        self.assertEqual(state.changes, {})
+
+    def test_module_removal_and_return_preserve_the_original_baseline(self):
+        self.module.Options.limit = 10
+        state = self.track()
+        del sys.modules[self.name]
+        try:
+            state.advance(test_ref(1), {})
+            key = ("class", self.name + ".Options.limit")
+            self.assertEqual(state.changes[key].action, "removed")
+            self.module.Options.limit = 11
+            self.assertFalse(state.advance(test_ref(2), {}))
+        finally:
+            sys.modules[self.name] = self.module
+        state.advance(test_ref(3), {})
+        self.assertEqual(state.changes[key].test.public["order"], 3)
+        self.module.Options.limit = 10
+        state.advance(test_ref(4), {})
+        self.assertEqual(state.changes, {})
+
+    def test_initial_import_is_quiet_and_module_replacement_does_not_run_descriptors(self):
+        class Meta(type):
+            @property
+            def __dict__(cls):
+                raise AssertionError("inspected a metaclass property")
+
+        name = self.name + ".sub"
+        state = self.track()
+        module = types.ModuleType(name)
+        module.Options = Meta("Options", (), {"__module__": name, "limit": 10})
+        sys.modules[name] = module
+        self.addCleanup(sys.modules.pop, name)
+        self.assertFalse(state.advance(test_ref(1), {}))
+        sys.modules[name] = types.ModuleType(name)
+        self.assertTrue(state.advance(test_ref(2), {}))
+        self.assertEqual(state.changes["class", name + ".Options.limit"].action, "removed")
+        sys.modules[name] = module
+        state.advance(test_ref(3), {})
+        self.assertEqual(state.changes, {})
+
     def test_container_type_changes_and_large_integers(self):
         for original, replacement in (([], set()), (set(), []), (0, sys.hash_info.modulus)):
             with self.subTest(original=original):
