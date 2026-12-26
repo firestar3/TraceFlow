@@ -3,10 +3,15 @@
 import argparse
 import runpy
 import sys
+from importlib.machinery import SourceFileLoader
+from importlib.util import MAGIC_NUMBER
 from pathlib import Path
+from pkgutil import get_importer
+from types import ModuleType
 
 from . import __version__
 from ._collector import Recorder
+from ._exit import successful_exit
 from ._report import render_html, render_json
 
 
@@ -44,9 +49,14 @@ def _parse(argv):
     parser.add_argument("--html", type=Path, metavar="FILE", help="write an offline HTML report")
     parser.add_argument("--json", type=Path, metavar="FILE", help="write machine-readable recording data")
     parser.add_argument("--force", action="store_true", help="replace existing reports")
-    parser.add_argument("script", nargs="?", help="Python file to run")
-    parser.add_argument("args", nargs=argparse.REMAINDER, help="arguments passed to the script")
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="script",
+                        help="Python file to run and arguments passed to the script")
     opts = parser.parse_args(argv)
+    command = opts.command
+    if command[:1] == ["--"]:
+        command = command[1:]
+    opts.script = command[0] if command else None
+    opts.args = command[1:]
     if opts.profile:
         if opts.max_depth or opts.max_calls:
             parser.error("--max-depth and --max-calls apply to exact traces. Use --max-samples with --profile.")
@@ -158,6 +168,9 @@ def _summary(calls):
 
 def _output(opts, script, recording, incomplete):
     calls = recording.calls
+    if recording.interrupted:
+        incomplete = True
+        _say("TraceFlow: tracing stopped early. The report is incomplete.")
     if not calls:
         _say("TraceFlow: no matching function calls. Try --root DIR to include other files.")
     elif opts.summary:
@@ -175,10 +188,36 @@ def _output(opts, script, recording, incomplete):
         if dest is None:
             continue
         if kind == "html":
-            text = render_html(title, calls, recording.truncated)
+            text = render_html(title, calls, recording.truncated, incomplete=incomplete)
         else:
             text = render_json(title, calls, recording.truncated, incomplete=incomplete)
         _write(dest, text, opts.force)
+
+
+def _run_script(path):
+    if get_importer(path) is not None:
+        runpy.run_path(path, run_name="__main__")
+        return
+    loader = SourceFileLoader("__main__", path)
+    source = loader.get_data(path)
+    if source.startswith(MAGIC_NUMBER):
+        runpy.run_path(path, run_name="__main__")
+        return
+    code = loader.source_to_code(source, path)
+    del source
+    module = ModuleType("__main__")
+    module.__file__ = path
+    module.__cached__ = None
+    module.__package__ = ""
+    previous = sys.modules.get("__main__")
+    sys.modules["__main__"] = module
+    try:
+        exec(code, vars(module))  # noqa: S102
+    finally:
+        if previous is None:
+            sys.modules.pop("__main__", None)
+        else:
+            sys.modules["__main__"] = previous
 
 
 def main(argv=None):
@@ -197,10 +236,10 @@ def main(argv=None):
     try:
         with recording:
             started = True
-            runpy.run_path(opts.script, run_name="__main__")
+            _run_script(opts.script)
         incomplete = False
     except SystemExit as exc:
-        incomplete = exc.code is not None and exc.code != 0
+        incomplete = not successful_exit(exc)
         raise
     finally:
         sys.argv, sys.path = old_argv, old_path

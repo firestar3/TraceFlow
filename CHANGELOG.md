@@ -12,6 +12,18 @@
   With `--traceflow-verify --traceflow-bisect` it searches for a reproducing
   sequence, including changes outside its state tracking. Verification
   preserves pytest-randomly's seed when the plugin is active.
+- Scripts can consume their argument list and receive literal `--` arguments.
+  TraceFlow preserves custom exit messages and flags interrupted recordings
+  so they cannot pass a regression check.
+- Exact tracing distinguishes handled generator exceptions from failures
+  and releases its hook after the call limit and the last open call.
+- Decorated calls respect existing debugger hooks. Background tasks can keep
+  printing after the decorated parent returns.
+- Profile collection handles concurrent starts and stops. Reports use less
+  temporary memory, and timing budgets are independent of the application's
+  decimal precision.
+- Why distinguishes more changes to integers and containers, and keeps
+  collecting from existing modules when it reaches the code limit.
 
 ## 2.0.0 · December 25, 2026
 

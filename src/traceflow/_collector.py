@@ -10,6 +10,8 @@ from zipimport import zipimporter
 
 from ._sources import source_lookup, zip_origin
 
+_TYPE_NAME = type.__dict__["__name__"].__get__
+
 
 @dataclass
 class Call:
@@ -22,13 +24,22 @@ class Call:
     exception: Optional[str] = None
 
 
+def _exit_opcode(frame):
+    code = frame.f_code.co_code
+    offset = frame.f_lasti
+    if not 0 <= offset < len(code):
+        return ""
+    opcode = dis.opname[code[offset]]
+    if opcode == "RESUME" and offset >= 2 and dis.opname[code[offset - 2]].startswith("YIELD_"):
+        return dis.opname[code[offset - 2]]
+    return opcode
+
+
 def _normal_exit(frame):
     # A 'return' event with None can also mean an exception escaped. A
     # handled exception followed by a return or yield is a normal exit.
-    code = frame.f_code.co_code
-    offset = frame.f_lasti
-    return (0 <= offset < len(code) and
-            dis.opname[code[offset]].startswith(("RETURN_", "YIELD_")))
+    op = _exit_opcode(frame)
+    return op.startswith("RETURN_") or (op.startswith("YIELD_") and not frame.f_trace_lines)
 
 
 class Recorder:
@@ -38,6 +49,7 @@ class Recorder:
         self.calls = []
         self.timeline = [] if timeline else None
         self.truncated = False
+        self.interrupted = False
         self._stack = []
         self._max_depth = max_depth
         self._max_calls = max_calls
@@ -45,13 +57,26 @@ class Recorder:
 
     def __enter__(self):
         self._previous = sys.gettrace()
-        self.started = perf_counter()
-        sys.settrace(self._enter_call)
+        self.started = self._last_return = perf_counter()
+        self._hook = self._enter_call
+        self._local = self._in_call
+        sys.settrace(self._hook)
         return self
 
     def __exit__(self, *exc):
+        self.interrupted = bool(self._stack) or sys.gettrace() is not self._hook
         sys.settrace(self._previous)
+        self._hook = self._previous = self._local = None
         self.ended = perf_counter()
+        if self._stack:
+            last = max(self._last_return, self._stack[-1][1])
+            while self._stack:
+                self._finish(last)
+
+    def _stop_if_idle(self):
+        if not self._stack and self._previous is None and sys.gettrace() is self._hook:
+            sys.settrace(None)
+            self._hook = None
 
     def _enter_call(self, frame, event, arg):
         if self.truncated or event != "call":
@@ -71,36 +96,49 @@ class Recorder:
             return None
         if len(self.calls) >= self._max_calls:
             self.truncated = True
+            self._stop_if_idle()
             return None
 
         call = Call(code.co_name, filename, code.co_firstlineno, depth)
         self.calls.append(call)
+        lines = frame.f_trace_lines
         frame.f_trace_lines = False
         started = perf_counter()
-        self._stack.append((call, started))
+        self._stack.append((call, started, lines))
         if self.timeline is not None:
             self.timeline.append(("O", call, started))
-        return self._in_call
+        return self._local
+
+    def _finish(self, ended, frame=None, arg=None):
+        call, started, lines = self._stack.pop()
+        if self.timeline is not None:
+            self.timeline.append(("C", call, ended))
+        call.duration_ms = (ended - started) * 1000
+        # Each recorded child subtracts its inclusive time once.
+        call.self_ms += call.duration_ms
+        if call.self_ms < 0:
+            call.self_ms = 0.0
+        if self._stack:
+            self._stack[-1][0].self_ms -= call.duration_ms
+        if frame is not None:
+            if call.exception and (arg is not None or _normal_exit(frame)):
+                call.exception = None
+            frame.f_trace_lines = lines
+            frame.f_trace = None
 
     def _in_call(self, frame, event, arg):
         if event == "exception":
-            self._stack[-1][0].exception = arg[0].__name__
+            self._stack[-1][0].exception = _TYPE_NAME(arg[0])
+            if arg[0] is not GeneratorExit and _exit_opcode(frame).startswith("YIELD_"):
+                frame.f_trace_lines = True
+        elif event == "line":
+            frame.f_trace_lines = False
         elif event == "return":
-            ended = perf_counter()
-            call, started = self._stack.pop()
-            if self.timeline is not None:
-                self.timeline.append(("C", call, ended))
-            call.duration_ms = (ended - started) * 1000
-            # Each recorded child subtracts its inclusive time once.
-            call.self_ms += call.duration_ms
-            if call.self_ms < 0:
-                call.self_ms = 0.0
-            if self._stack:
-                self._stack[-1][0].self_ms -= call.duration_ms
-            if call.exception and (arg is not None or _normal_exit(frame)):
-                call.exception = None
+            self._last_return = perf_counter()
+            self._finish(self._last_return, frame, arg)
             # Yield/await ends one segment. A resume starts a new one and
             # may be filtered out by the depth or call limit.
-            frame.f_trace = None
+            if self.truncated:
+                self._stop_if_idle()
             return None
-        return self._in_call
+        return self._local

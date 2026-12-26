@@ -30,12 +30,14 @@ def _stamp(value):
     if cls is dict:
         return ("dict", len(value), tuple((id(k), id(v)) for k, v in
                                           islice(value.items(), _MAX_MEMBERS)))
-    if cls is list or cls is set:
-        return ("container", len(value), tuple(map(id, islice(value, _MAX_MEMBERS))))
+    if cls is list:
+        return ("list", len(value), tuple(map(id, islice(value, _MAX_MEMBERS))))
+    if cls is set:
+        return ("set", len(value), frozenset(map(id, islice(value, _MAX_MEMBERS))))
     if cls is _CACHE:
         return ("cache", id(value), _CACHE.cache_info(value).currsize)
     if cls is int:
-        return ("number", hash(abs(value)), value < 0)
+        return ("number", hash(abs(value)), value < 0, value.bit_length())
     if cls is str or cls is bytes or cls is bool or value is None:
         return ("scalar", id(cls), hash(value))
     return ("object", id(cls), id(value))

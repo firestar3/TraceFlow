@@ -2,7 +2,9 @@
 
 import sys
 from pathlib import Path
+from threading import Lock
 
+from ._exit import successful_exit
 from ._sampling import Sampler
 
 __all__ = ["Profiler"]
@@ -31,28 +33,49 @@ class Profiler:
         self._script = None
         self._sampler = None
         self._active = False
+        self._state = Lock()
 
     def __enter__(self):
-        if self._active:
-            raise RuntimeError("this profiler is already running")
-        if not hasattr(sys, "_current_frames"):
+        supported = callable(getattr(sys, "_current_frames", None))
+        if not supported:
             raise RuntimeError("profiling requires sys._current_frames()")
-        sampler = Sampler(self._script, self.root, self.interval_ms, self.threads, self.max_samples)
-        sampler.start()
-        self._sampler = sampler
-        self._active = True
+        with self._state:
+            if self._active:
+                raise RuntimeError("this profiler is already running")
+            self._active = True
+        sampler = None
+        try:
+            sampler = Sampler(self._script, self.root, self.interval_ms, self.threads, self.max_samples)
+            sampler.start()
+            self._sampler = sampler
+        except BaseException:
+            if sampler is not None:
+                sampler.stopped.set()
+            with self._state:
+                self._active = False
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        self._sampler.stop()
-        self._active = False
-        self._incomplete = exc_type is not None and not (isinstance(exc, SystemExit) and exc.code in (0, None))
+        try:
+            self._sampler.stop()
+            self._incomplete = exc_type is not None and not (
+                issubclass(exc_type, SystemExit) and successful_exit(exc)
+            )
+        except BaseException:
+            self._sampler = None
+            raise
+        finally:
+            with self._state:
+                self._active = False
 
     def report(self, title="Python profile"):
         """Return a detached, JSON-compatible snapshot of the last completed block."""
-        if self._active or self._sampler is None:
-            raise RuntimeError("finish a profiling block before reading a report")
-        return self._sampler.report(title, self._incomplete)
+        with self._state:
+            if self._active or self._sampler is None:
+                raise RuntimeError("finish a profiling block before reading a report")
+            sampler, incomplete = self._sampler, self._incomplete
+        return sampler.report(title, incomplete)
 
     def to_html(self, title="Python profile"):
         """Return a standalone interactive flame graph."""

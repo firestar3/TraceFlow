@@ -19,11 +19,19 @@ def label(text):
 
 
 def observation_stats(samples):
-    """Several threads at one instant still represent one observation."""
-    intervals = {s["end_us"]: s["weight_us"] for s in samples}
-    count = len(intervals)
-    longest = max(intervals.values(), default=0)
-    elapsed = sum(intervals.values())
+    """Chronological samples from the same tick share a single interval."""
+    previous = None
+    count = elapsed = longest = 0
+    for sample in samples:
+        end = sample["end_us"]
+        if end == previous:
+            continue
+        previous = end
+        count += 1
+        weight = sample["weight_us"]
+        elapsed += weight
+        if weight > longest:  # noqa: PLR1730
+            longest = weight
     warnings = []
     if 0 < count < 20:
         warnings.append("Few samples. Use a longer workload or exact tracing for short calls.")
@@ -73,6 +81,8 @@ class Sampler:
             self.limits.add("sampling interrupted")
 
     def tick(self, frames, now, weight):
+        if self.stopped.is_set():
+            return False
         if not self.threads:
             frames = {self.owner: frames.get(self.owner)}
         for ident, frame in frames.items():

@@ -59,6 +59,71 @@ class TraceCommandTests(unittest.TestCase):
         self.assertNotIn("sibling", result.stderr)
         self.assertIn("sibling", self.cli("--root", self.project, self.script).stderr)
 
+    def test_preserves_script_option_terminators(self):
+        self.write_script("import sys, json\nprint(json.dumps(sys.argv[1:]))")
+        for flags in ((), ("--profile",), ("--",), ("--profile", "--")):
+            with self.subTest(flags=flags):
+                args = ["--", "--profile", "two words", "--"]
+                result = self.cli(*flags, self.script, *args)
+                self.assertEqual(json.loads(result.stdout), args)
+
+    def test_script_can_consume_all_of_argv(self):
+        for flags in ((), ("--profile",)):
+            for status in (0, 7):
+                with self.subTest(flags=flags, status=status):
+                    self.write_script(f"""
+                        import __main__, sys
+                        assert vars(__main__) is globals()
+                        assert __file__ == sys.argv[0]
+                        sys.argv.clear()
+                        if {status}:
+                            raise SystemExit({status})
+                    """)
+                    self.cli(*flags, "--force", "--json", self.report, self.script, status=status)
+                    data = json.loads(self.report.read_text(encoding="utf-8"))
+                    self.assertEqual(bool(data.get("incomplete")), bool(status))
+
+    def test_interrupted_call_trace_is_incomplete_and_timings_are_nonnegative(self):
+        for stop in ("child(); sys.settrace(None)", "child()"):
+            self.write_script(f"""
+                import sys
+                def child(): pass
+                def parent(): {stop}
+                parent()
+                sys.settrace(None)
+                child()
+            """)
+            result = self.cli("--force", "--json", self.report, "--html", "report.html",
+                              "--speedscope", "timeline", self.script)
+            self.assertIn("incomplete", result.stderr)
+            data = json.loads(self.report.read_text(encoding="utf-8"))
+            self.assertTrue(data["incomplete"])
+            for call in data["calls"]:
+                self.assertGreaterEqual(call["self_ms"], 0)
+                self.assertLessEqual(call["self_ms"], call["duration_ms"])
+            self.assertIn("(partial)", (self.root / "report.html").read_text(encoding="utf-8"))
+            speed = json.loads((self.root / "timeline").read_text(encoding="utf-8"))
+            self.assertIn("(partial)", speed["name"])
+            events = speed["profiles"][0]["events"]
+            self.assertEqual([e["type"] for e in events], list("OOCC"))
+            self.assertIn("incomplete", self.cli("diff", self.report, self.report, status=2).stderr)
+
+    def test_custom_system_exit_is_not_compared_or_masked(self):
+        self.write_script("""
+            class Abort:
+                def __eq__(self, other):
+                    raise RuntimeError("unwanted comparison")
+                __ne__ = __eq__
+                def __str__(self):
+                    return "expected exit message"
+            raise SystemExit(Abort())
+        """)
+        for flags in ((), ("--profile",)):
+            result = self.cli(*flags, "--force", "--json", self.report, self.script, status=1)
+            self.assertIn("expected exit message", result.stderr)
+            self.assertNotIn("unwanted comparison", result.stderr)
+            self.assertTrue(json.loads(self.report.read_text(encoding="utf-8"))["incomplete"])
+
     def test_combined_reports_show_calls_without_values(self):
         self.write_script("""
             import os

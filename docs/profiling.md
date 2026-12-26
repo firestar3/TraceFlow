@@ -59,8 +59,11 @@ For a short script, run `traceflow --speedscope events.json script.py` to
 get an exact timeline of recorded calls. Select `--root` as needed. Exact
 timelines are single-threaded and preserve recursive entries and exits.
 `--max-depth` filters visible calls and `--max-calls` caps the recording.
-If the program removes the trace hook mid-call, the export closes open
-frames at the last observation and labels the timeline partial.
+Once a call exceeds the limit, TraceFlow finishes any open calls before
+releasing its hook. If the program removes or replaces the hook and leaves
+the recording interrupted, TraceFlow closes open frames at the last
+observation. The command line and pytest plugin mark the report incomplete.
+`traceflow diff` rejects incomplete and truncated recordings.
 
 ## Profile a block in a running program
 

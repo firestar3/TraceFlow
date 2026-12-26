@@ -1,4 +1,5 @@
 import json
+from decimal import Inexact, localcontext
 from pathlib import Path
 import tempfile
 import unittest
@@ -101,6 +102,17 @@ class DiffTests(unittest.TestCase):
         self.assertTrue(self.diff(max_extra_ms=0.299999)["failed"])
         save(self.before, [call(duration=0.3)])
         self.assertFalse(self.diff(max_extra_ms=0)["failed"])
+
+    def test_application_decimal_precision_cannot_change_a_budget_verdict(self):
+        save(self.before, [call(duration=15)])
+        save(self.after, [call(duration=15.123)])
+        with localcontext() as context:
+            context.prec = 3
+            context.traps[Inexact] = True
+            self.assertTrue(self.diff(max_extra_ms=0.1)["failed"])
+            self.assertFalse(self.diff(max_extra_ms=0.123)["failed"])
+            self.assertEqual(context.prec, 3)
+            self.assertFalse(context.flags[Inexact])
 
     def test_empty_recordings_only_allowed_without_limits(self):
         for path in (self.after, self.before):

@@ -7,11 +7,18 @@ import threading
 import time
 import unittest
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from traceflow._profile_report import render_html, render_speedscope, summary
+from traceflow._collector import Recorder
+from traceflow._profile_report import (
+    render_html,
+    render_speedscope,
+    render_timeline,
+    summary,
+)
 from traceflow._sampling import Sampler, observation_stats
 from traceflow.profiling import Profiler
 
@@ -46,6 +53,28 @@ class SampleTests(unittest.TestCase):
         capture.tick({capture.owner: frame("first", 3)}, 200, 200)
         capture.tick({capture.owner: frame("beyond_limit", 6)}, 400, 200)
         self.assertEqual(len(capture.frames), 1)
+
+    def test_discards_snapshot_if_stopped_during_frame_capture(self):
+        capture = sampler()
+        capture.stopped.set()
+        self.assertFalse(capture.tick({capture.owner: frame("late", 7)}, 600, 600))
+        self.assertFalse(capture.samples)
+        self.assertFalse(capture.frames)
+
+    def test_exact_export_marks_a_removed_trace_hook_even_with_no_open_calls(self):
+        def turn_off():
+            sys.settrace(None)
+
+        for nested in (False, True):
+            with Recorder(HERE, timeline=True) as recording:
+                if nested:
+                    turn_off()
+                else:
+                    sys.settrace(None)
+            exported = json.loads(render_timeline("app", recording))
+            self.assertEqual(exported["name"], "app (partial)")
+            events = exported["profiles"][0]["events"]
+            self.assertEqual([event["type"] for event in events], ["O", "C"] if nested else [])
 
     def test_leaf_line_and_self_time_use_measured_weights(self):
         capture = sampler()
@@ -124,6 +153,65 @@ class SampleTests(unittest.TestCase):
 
 @unittest.skipUnless(hasattr(sys, "_current_frames"), "requires thread stack snapshots")
 class ProfileTests(unittest.TestCase):
+    def test_shared_profiler_rejects_concurrent_entry_during_startup(self):
+        profiler = Profiler(ROOT, interval_ms=60000)
+        entered = threading.Event()
+        release = threading.Event()
+        start = Sampler.start
+
+        def pause_start(capture):
+            start(capture)
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=5)
+
+        def profile_once():
+            with profiler:
+                return profiler._sampler.worker
+
+        with patch.object(Sampler, "start", pause_start), ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(profile_once)
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                with self.assertRaisesRegex(RuntimeError, "already running"):
+                    profile_once()
+            finally:
+                release.set()
+            self.assertFalse(first.result(timeout=5).is_alive())
+        self.assertFalse(profile_once().is_alive())
+
+    def test_failed_start_stops_worker_and_allows_retry(self):
+        profiler = Profiler(ROOT, interval_ms=60000)
+        workers = []
+        start = Sampler.start
+
+        def interrupted(capture):
+            start(capture)
+            workers.append(capture.worker)
+            raise RuntimeError("start failed")
+
+        with patch.object(Sampler, "start", interrupted), self.assertRaisesRegex(RuntimeError, "start failed"):
+            profiler.__enter__()
+        workers[0].join(timeout=3)
+        self.assertFalse(workers[0].is_alive())
+        with patch.object(sys, "_current_frames", None), self.assertRaisesRegex(RuntimeError, "requires"):
+            profiler.__enter__()
+        with profiler:
+            pass
+        self.assertFalse(profiler.report()["incomplete"])
+
+    def test_exit_status_never_compares_arbitrary_objects_with_zero(self):
+        class Status:
+            def __eq__(self, other):
+                raise AssertionError("comparison ran")
+
+        profiler = Profiler(ROOT, interval_ms=60000)
+        for code, incomplete in ((None, False), (0, False), (False, False), (5, True), (0.0, True), (Status(), True)):
+            with self.assertRaises(SystemExit) as caught, profiler:
+                raise SystemExit(code)
+            self.assertIs(caught.exception.code, code)
+            self.assertIs(profiler.report()["incomplete"], incomplete)
+
     def test_sampler_releases_locals_and_preserves_active_debug_hooks(self):
         def observer(frame, event, arg):
             return None

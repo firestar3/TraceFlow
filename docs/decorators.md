@@ -62,7 +62,7 @@ process(data=[0, 1, 2, 3, 4, 5, 6, 7, 8,...)
 └── return [0, 2, 4, 6, 8, 10, 12, 14,... [0.0001s]
 ```
 
-The character limit applies to both arguments and return values. Set `truncate_len=None` or `truncate_len=0` to disable truncation entirely.
+The character limit applies to both arguments and return values. For limits of one to three characters, a truncated value shows only as many dots as fit. Set `truncate_len=None` or `truncate_len=0` to disable truncation entirely.
 
 ---
 
@@ -270,6 +270,10 @@ sum_list(items=[10, 20, 30])
 ```
 
 Variable tracking uses Python's trace hook and adds overhead. Use it on selected sync or async functions in text mode. It compares snapshots at line events and may miss changes on the final line.
+
+If a debugger, coverage tool or TraceFlow's exact recorder already owns
+`sys.settrace`, `@watch` skips variable tracking for that call. Function
+arguments, results and timing still follow your decorator settings.
 
 ### Selective Variable Tracking
 

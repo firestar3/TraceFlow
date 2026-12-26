@@ -145,3 +145,20 @@ class MonitoringTests(unittest.TestCase):
                 os.environ[key] = "kept"
                 self.assertEqual(os.environ[key], "kept")
             self.assertIn("monitoring event skipped", self.state.limits)
+
+    def test_code_limit_does_not_stop_recording_when_a_global_is_restored(self):
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+        key = ("global", __name__ + ".FAILURE")
+        code = self.test_code_limit_does_not_stop_recording_when_a_global_is_restored.__code__
+        self.monitor.loads[key] = {code}
+        with patch("traceflow._why.monitor._MAX_CODES", len(self.monitor.targets)):
+            self.state.changes[key] = object()
+            self.monitor.begin()
+            self.assertIn("code limit", self.state.limits)
+            self.assertNotIn(code, self.monitor.watching)
+            self.state.changes.clear()
+            self.monitor.begin()
+            with patch.dict(os.environ, {"TF_AFTER_LIMIT": "on"}):
+                self.assertIn(("env", "TF_AFTER_LIMIT"), self.monitor.writes)

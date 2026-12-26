@@ -1,34 +1,51 @@
 """Public tracing decorators, named blocks and runtime controls."""
 
-import contextvars
 import functools
 import inspect
 import sys as _sys
 import threading as _threading
 
 from ._output import Output
-from ._trace import Trace, TraceOptions, continuation, depth as _depth
+from ._scope import ScopedValue
+from ._trace import Trace, TraceOptions, continuation
+from ._trace import depth as _depth
 
 _enabled = True
 # A shared block needs one entry per nested use, including disabled entries.
-_block_entries = contextvars.ContextVar("traceflow_blocks", default=None)
+_block_entries = ScopedValue("traceflow_blocks")
 _async_trace_state = _threading.local()
+
+
+class _VariableTrace:
+    def __init__(self, code=None, local=None):
+        self.code = code
+        self.local = local
+
+    def __call__(self, frame, event, arg):
+        if event == "call" and frame.f_code is self.code:
+            return self.local
+        return None
+
+
+_async_trace = _VariableTrace()
+
+
+def _can_track_variables():
+    hook = _sys.gettrace()
+    return hook is None or type(hook) is _VariableTrace
 
 
 def _enable_async_trace():
     users = getattr(_async_trace_state, "refcount", 0)
-    if users == 0:
-        _async_trace_state.old_trace = _sys.gettrace()
-        if _async_trace_state.old_trace is None:
-            _sys.settrace(lambda f, e, a: None)
+    if users == 0 and _sys.gettrace() is None:
+        _sys.settrace(_async_trace)
     _async_trace_state.refcount = users + 1
 
 
 def _disable_async_trace():
     _async_trace_state.refcount -= 1
-    if _async_trace_state.refcount == 0:
-        _sys.settrace(_async_trace_state.old_trace)
-        _async_trace_state.old_trace = None
+    if _async_trace_state.refcount == 0 and _sys.gettrace() is _async_trace:
+        _sys.settrace(None)
 
 
 def enable():
@@ -64,7 +81,8 @@ def watch(
         export_path (str or Path): Append trace lines to a UTF-8 file. Failed writes
             issue a RuntimeWarning and are retried on subsequent lines.
         track_vars (bool or list): Log local variable assignments. True for all variables,
-            or a list of variable name strings to track selectively.
+            or a list of variable name strings to track selectively. Existing
+            debugger and coverage trace hooks take precedence.
         capture_prints (bool): Intercept print() calls and log them inline in the tree.
             JSON records store these lines in the "prints" array.
         track_memory (bool): Include the process-wide change in traced memory.
@@ -115,6 +133,12 @@ def watch(
         signature = inspect.signature(func)
     except Exception:
         signature = None
+    positional = None
+    if signature is not None and all(
+        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for p in signature.parameters.values()
+    ):
+        positional = tuple(signature.parameters)
 
     def _get_repr(val):
         """Return a repr string for *val*, truncated to *truncate_len* characters."""
@@ -123,6 +147,8 @@ def watch(
         except Exception:
             return "<repr error>"
         if truncate_len and len(s) > truncate_len:
+            if truncate_len <= 3:
+                return "..."[:truncate_len]
             s = s[:truncate_len - 3] + "..."
         return s
 
@@ -136,6 +162,8 @@ def watch(
         return _get_repr(value)
 
     def _get_masked_args(args, kwargs):
+        if not kwargs and positional is not None and len(args) == len(positional):
+            return {k: _format_arg(k, v) for k, v in zip(positional, args)}
         try:
             bound = signature.bind(*args, **kwargs) if signature is not None else None
         except TypeError:
@@ -160,11 +188,10 @@ def watch(
         assert_return=assert_return,
     )
 
-    def _make_var_tracer(depth, is_async=False):
+    def _make_var_tracer(depth):
         """Create a sys.settrace local tracer for variable state tracking."""
         var_prefix = continuation(depth + 1)
         prev_locals = [None]
-        target_code = func.__code__
 
         var_filter = None
         if isinstance(track_vars, list):
@@ -190,15 +217,7 @@ def watch(
                     prev_locals[0] = current
             return local_tracer
 
-        if is_async:
-            return local_tracer
-
-        def global_tracer(frame, event, arg):
-            if event == 'call' and frame.f_code is target_code:
-                return local_tracer
-            return None
-
-        return global_tracer
+        return local_tracer
 
     if is_async:
         @functools.wraps(func)
@@ -216,11 +235,11 @@ def watch(
 
             with Trace(options, func.__name__, _get_masked_args(args, kwargs)) as call:
                 coro = func(*args, **kwargs)
-                if track_vars and not export_json:
+                if track_vars and not export_json and _can_track_variables():
                     _enable_async_trace()
                     try:
                         if getattr(coro, 'cr_frame', None) is not None:
-                            coro.cr_frame.f_trace = _make_var_tracer(depth, is_async=True)
+                            coro.cr_frame.f_trace = _make_var_tracer(depth)
                         call.result = await coro
                     finally:
                         _disable_async_trace()
@@ -243,13 +262,15 @@ def watch(
                 _depth.reset(token)
 
         with Trace(options, func.__name__, _get_masked_args(args, kwargs)) as call:
-            if track_vars and not export_json:
+            if track_vars and not export_json and _can_track_variables() and hasattr(func, "__code__"):
                 old_trace = _sys.gettrace()
-                _sys.settrace(_make_var_tracer(depth))
+                hook = _VariableTrace(func.__code__, _make_var_tracer(depth))
+                _sys.settrace(hook)
                 try:
                     call.result = func(*args, **kwargs)
                 finally:
-                    _sys.settrace(old_trace)
+                    if _sys.gettrace() is hook:
+                        _sys.settrace(old_trace)
             else:
                 call.result = func(*args, **kwargs)
             return call.result
@@ -319,12 +340,11 @@ class watch_block:
 
     def __enter__(self):
         entry = self._start()
-        _block_entries.set((entry, _block_entries.get()))
+        _block_entries.set(entry)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        entry, previous = _block_entries.get()
-        _block_entries.set(previous)
+        entry = _block_entries.reset()
         if entry is not None:
             entry.__exit__(exc_type, exc_val, exc_tb)
         return False

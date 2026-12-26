@@ -2,7 +2,6 @@
 
 import json
 import pkgutil
-from dataclasses import asdict
 
 
 def render_json(title, calls, truncated=False, *, incomplete=False):
@@ -10,18 +9,25 @@ def render_json(title, calls, truncated=False, *, incomplete=False):
     data = {
         "title": title,
         "truncated": truncated,
-        "calls": [asdict(call) for call in calls],
+        "calls": [
+            {
+                "name": call.name, "filename": call.filename, "lineno": call.lineno,
+                "depth": call.depth, "duration_ms": call.duration_ms, "self_ms": call.self_ms,
+                "exception": call.exception,
+            }
+            for call in calls
+        ],
     }
     if incomplete:
         data["incomplete"] = True
     return json.dumps(data, indent=2, allow_nan=False)
 
 
-def render_html(title, calls, truncated=False):
+def render_html(title, calls, truncated=False, *, incomplete=False):
     """Return a standalone UTF-8 HTML document for calls in entry order."""
     template = pkgutil.get_data("traceflow", "_report.html").decode("utf-8")
     data = {
-        "title": title,
+        "title": title + " (partial)" if incomplete else title,
         "truncated": truncated,
         "calls": [
             {

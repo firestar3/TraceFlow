@@ -36,6 +36,18 @@ class StateTests(unittest.TestCase):
     def track(self):
         return State(self.sources, [self.name], ["TF_STATE_EXAMPLE"])
 
+    def test_container_type_changes_and_large_integers(self):
+        for original, replacement in (([], set()), (set(), []), (0, sys.hash_info.modulus)):
+            with self.subTest(original=original):
+                self.module.setting = original
+                state = self.track()
+                self.module.setting = replacement
+                self.assertTrue(state.advance(test_ref(1), {}))
+                self.assertIn(("global", self.name + ".setting"), state.changes)
+                self.module.setting = original
+                state.advance(test_ref(2), {})
+                self.assertEqual(state.changes, {})
+
     def test_unchanged_intermediate_then_restored_removes_writer(self):
         self.module.count = 0
         state = self.track()

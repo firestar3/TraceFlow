@@ -3,7 +3,7 @@
 import json
 import math
 from collections import Counter, defaultdict
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from pathlib import Path
 
 
@@ -26,10 +26,12 @@ def _check_symbol(filename, name):
         raise ValueError("invalid function name")
 
 
-def _validate_call(call, stack_size):
+def _validate_call(call, stack_size, known):
     if not isinstance(call, dict):
         raise ValueError("expected a call object")
-    _check_symbol(call.get("filename"), call.get("name"))
+    key = call.get("filename"), call.get("name")
+    if type(key[0]) is not str or type(key[1]) is not str or key not in known:
+        _check_symbol(*key)
     if type(call.get("lineno")) is not int or call["lineno"] < 1:
         raise ValueError("invalid lineno")
     if type(call.get("depth")) is not int or not 0 <= call["depth"] <= stack_size:
@@ -40,6 +42,7 @@ def _validate_call(call, stack_size):
         raise ValueError("invalid self_ms")
     if "exception" not in call or (call["exception"] is not None and not _label(call["exception"])):
         raise ValueError("invalid exception")
+    return key
 
 
 def _stats():
@@ -87,13 +90,12 @@ def _summarize(path, side):
     stack = []
     for index, call in enumerate(data["calls"], 1):
         try:
-            _validate_call(call, len(stack))
+            key = _validate_call(call, len(stack), functions)
         except ValueError as exc:
             raise ValueError(f"{side} report, call {index}: {exc}") from None
 
         # The recorder appends on entry. Popping to this depth leaves the direct caller.
         del stack[call["depth"]:]
-        key = call["filename"], call["name"]
         if stack:
             callers[key][stack[-1]] += 1
         else:
@@ -107,8 +109,9 @@ def _summarize(path, side):
         if call["exception"] is not None:
             stats["exceptions"] += 1
             totals["exceptions"] += 1
-        if not math.isfinite(totals["duration_ms"]) or not math.isfinite(stats["self_ms"]):
-            raise ValueError(f"timings overflow in {side} report")
+    if not math.isfinite(totals["duration_ms"]) or any(
+            not math.isfinite(stats["self_ms"]) for stats in functions.values()):
+        raise ValueError(f"timings overflow in {side} report")
     totals["duration_ms"] = float(totals["duration_ms"])
     return totals, functions, callers
 
@@ -129,6 +132,11 @@ def _rank(row):
 
 def compare(before_path, after_path, *, max_extra_calls=None, max_extra_ms=None):
     """Group by file and function name so edits that shift line numbers still match."""
+    with localcontext(Context(prec=34)):
+        return _compare(before_path, after_path, max_extra_calls, max_extra_ms)
+
+
+def _compare(before_path, after_path, max_extra_calls, max_extra_ms):
     if max_extra_calls is not None and (type(max_extra_calls) is not int or max_extra_calls < 0):
         raise ValueError("max_extra_calls must be a nonnegative integer")
     if max_extra_ms is not None:
@@ -161,7 +169,8 @@ def compare(before_path, after_path, *, max_extra_calls=None, max_extra_ms=None)
         last["self_ms"] = float(last["self_ms"])
         rows.append({
             "filename": key[0], "name": key[1], "before": first, "after": last,
-            "caller": _top_caller(old_callers[key], new_callers[key]) if extra_calls > 0 else None,
+            "caller": _top_caller(old_callers[key], new_callers[key])
+            if extra_calls > 0 and key in new_callers else None,
             "regressions": regressions,
         })
     rows.sort(key=_rank)

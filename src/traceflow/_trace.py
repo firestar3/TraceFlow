@@ -1,15 +1,14 @@
 """Per-invocation state for traced calls and named blocks."""
 
-import contextvars
 import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from ._memory import finish_memory, start_memory
 from ._output import LogBuffer, Output, PrintCapture
+from ._scope import ScopedValue
 
-
-depth = contextvars.ContextVar("depth", default=0)
+depth = ScopedValue("depth", default=0)
 
 
 def prefix(level):

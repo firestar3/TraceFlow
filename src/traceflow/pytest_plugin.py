@@ -109,7 +109,8 @@ def _save(directory, item, recording):
     suffix = hashlib.sha256(item.nodeid.encode("utf-8")).hexdigest()[:12]
     title = f"{label}-{suffix}"
     data = (title, recording.calls, recording.truncated)
-    html, payload = render_html(*data), render_json(*data)
+    html = render_html(*data, incomplete=recording.interrupted)
+    payload = render_json(*data, incomplete=recording.interrupted)
     directory.mkdir(parents=True, exist_ok=True)
     for number in itertools.count(1):
         stem = title if number == 1 else f"{title}-{number}"

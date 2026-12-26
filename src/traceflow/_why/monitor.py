@@ -132,7 +132,7 @@ class Monitor:
             self._target(code, self.targets[code] & ~self.api.events.INSTRUCTION)
         for code in watch - self.watching:
             self._instructions(code)
-        self.watching = watch
+        self.watching = watch.intersection(self.targets)
         self.active = True
 
     def _record(self, frame, key, read):

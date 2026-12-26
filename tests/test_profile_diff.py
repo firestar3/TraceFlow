@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from decimal import Inexact, localcontext
 from pathlib import Path
 
 from traceflow._diff import compare
@@ -53,6 +54,15 @@ class ProfileDiffTests(unittest.TestCase):
         text = "\n".join(_lines(result, 1))
         for snippet in ("Showing 1 of 2", "[over limit: self_ms]", "+5.001 ms from cart.py:checkout()"):
             self.assertIn(snippet, text)
+
+    def test_budget_uses_full_sample_precision_under_application_decimal_context(self):
+        with localcontext() as context:
+            context.prec = 2
+            context.traps[Inexact] = True
+            result = self.diff(profile(10001, 9999), max_extra_ms=5)
+            self.assertTrue(result["failed"])
+            self.assertEqual(context.prec, 2)
+            self.assertTrue(context.traps[Inexact])
 
     def test_sampled_ms_can_exceed_elapsed_time_only_across_threads(self):
         data = profile(10000, 10000)

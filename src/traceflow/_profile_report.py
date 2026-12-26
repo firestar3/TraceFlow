@@ -49,22 +49,14 @@ def _speedscope(title, frames, profiles):
 
 def render_timeline(title, recording, incomplete=False):
     """Keep gaps between exact calls and preserve recursive entry and exit order."""
-    frames, events, pending = {}, [], []
+    frames, events = {}, []
     for kind, call, timestamp in recording.timeline:
         key = call.name, call.filename, call.lineno
         index = frames.setdefault(key, len(frames))
         events.append({"type": kind, "frame": index,
                        "at": round((timestamp - recording.started) * 1e6)})
-        if kind == "O":
-            pending.append(index)
-        else:
-            pending.pop()
     end = round((recording.ended - recording.started) * 1e6)
-    # A script can replace its trace hook mid-call. Close the visible stack
-    # at the last observation, without attributing the unobserved tail.
-    for index in reversed(pending):
-        events.append({"type": "C", "frame": index, "at": events[-1]["at"]})
-    if incomplete or pending or recording.truncated:
+    if incomplete or recording.interrupted or recording.truncated:
         title += " (partial)"
     profile = {"type": "evented", "name": title, "unit": "microseconds",
                "startValue": 0, "endValue": end, "events": events}

@@ -78,10 +78,13 @@ def compare_profiles(before, after, old, new, old_callers, new_callers, limit):
         delta = last[0] - first[0]
         over = limit is not None and Decimal(delta) / 1000 > limit
         caller = None
-        increases = new_callers[key] - old_callers[key]
-        if delta > 0 and increases:
-            parent = min(increases, key=lambda k: (-increases[k], k))
-            caller = {"filename": parent[0], "name": parent[1], "extra_self_ms": increases[parent] / 1000}
+        if delta > 0 and key in new_callers:
+            increases = new_callers[key]
+            if key in old_callers:
+                increases = increases - old_callers[key]
+            if increases:
+                parent = min(increases, key=lambda k: (-increases[k], k))
+                caller = {"filename": parent[0], "name": parent[1], "extra_self_ms": increases[parent] / 1000}
         rows.append({
             "filename": key[0], "name": key[1], "caller": caller, "delta_ms": delta / 1000,
             "before": _stats(first, before), "after": _stats(last, after),

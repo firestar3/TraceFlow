@@ -1,12 +1,13 @@
 """Route trace lines and captured stdout without mixing the two."""
 
-import contextvars
 import sys as _sys
 import threading as _threading
 import warnings
 
-_print_capturer_active = contextvars.ContextVar('print_capturer_active', default=None)
-_log_buffer = contextvars.ContextVar('log_buffer', default=None)
+from ._scope import ScopedValue
+
+_print_capturer_active = ScopedValue('print_capturer_active')
+_log_buffer = ScopedValue('log_buffer')
 _stdout_lock = _threading.Lock()
 
 
@@ -49,10 +50,18 @@ class _MultiplexingStdout:
         active = _print_capturer_active.get()
         if active is None:
             return self._original.write(text)
-        lines = (active.pending + text).split("\n")
-        active.pending = lines.pop()
-        for line in lines:
-            active.emit(line)
+        if "\n" not in text:
+            if text:
+                active.pending.append(text)
+        else:
+            first, *lines = text.split("\n")
+            active.pending.append(first)
+            active.flush()
+            last = lines.pop()
+            for line in lines:
+                active.emit(line)
+            if last:
+                active.pending.append(last)
         return len(text)
 
     def flush(self):
@@ -69,7 +78,7 @@ class PrintCapture:
     """Share a stdout hook while keeping partial lines local to each call."""
 
     def __init__(self, log, prefix, export_json):
-        self.pending = ""
+        self.pending = []
         self.lines = [] if export_json else None
         if export_json:
             self.emit = self.lines.append
@@ -84,8 +93,9 @@ class PrintCapture:
 
     def flush(self):
         if self.pending:
-            self.emit(self.pending)
-            self.pending = ""
+            line = "".join(self.pending)
+            self.pending.clear()
+            self.emit(line)
 
     def close(self):
         _print_capturer_active.reset(self.token)
