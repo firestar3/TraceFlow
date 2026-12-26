@@ -3,7 +3,6 @@
 import tracemalloc
 from threading import Lock
 
-
 _lock = Lock()
 _users = 0
 _owned = False

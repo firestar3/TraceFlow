@@ -2,12 +2,12 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 
 import traceflow
 
@@ -32,7 +32,7 @@ class TraceCommandTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-m", "traceflow", *map(str, args)],
             cwd=str(self.root), env=env, capture_output=True,
-            encoding="utf-8", timeout=30,
+            encoding="utf-8", timeout=30, check=False,
         )
         self.assertEqual(result.returncode, status, result.stderr)
         return result
@@ -234,11 +234,13 @@ class TraceCommandTests(unittest.TestCase):
         self.assertEqual(result.stderr, "")
 
     def test_diff_accepts_legacy_reports_and_checks_self_time(self):
-        call = dict(name="lookup", depth=0, filename="app.py", lineno=3,
-                    duration_ms=2, self_ms=2, exception=None)
+        call = {
+            "name": "lookup", "depth": 0, "filename": "app.py", "lineno": 3,
+            "duration_ms": 2, "self_ms": 2, "exception": None,
+        }
         for name, ms in (("a", 2), ("b", 7)):
             call.update(duration_ms=ms, self_ms=ms)
-            data = dict(title="app.py", calls=[call], truncated=False)
+            data = {"title": "app.py", "calls": [call], "truncated": False}
             (self.root / name).write_text(json.dumps(data), encoding="utf-8")
         args = ("diff", "a", "b", "--fail-on-extra-ms")
         self.cli(*args, 5)

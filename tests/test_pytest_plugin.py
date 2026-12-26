@@ -2,12 +2,12 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 
 import traceflow
 
@@ -36,7 +36,7 @@ class PytestPluginTests(unittest.TestCase):
             [sys.executable, "-m", "pytest", "-p", "traceflow.pytest_plugin",
              "--rootdir=.", "-q", *args],
             cwd=str(self.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            encoding="utf-8", timeout=30,
+            encoding="utf-8", timeout=30, check=False,
         )
         self.assertEqual(result.returncode, status, result.stdout)
         return result.stdout

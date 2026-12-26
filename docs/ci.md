@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python -m pip install . "traceflow-py[pytest]==2.0.0"
+      - run: python -m pip install . "traceflow-py[pytest]==2.1.0"
       - run: python -m pytest --traceflow=why --traceflow-github --traceflow-dir why-reports
       - uses: actions/upload-artifact@v7
         if: failure()
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python -m pip install traceflow-py==2.0.0
+      - run: python -m pip install traceflow-py==2.1.0
       - run: traceflow --root . --json ../before.json examples/orders.py
         working-directory: base
       - run: traceflow --root . --json ../after.json examples/orders.py

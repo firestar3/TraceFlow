@@ -1,6 +1,9 @@
 import asyncio
+import concurrent.futures
+import logging
+
 import traceflow
-from traceflow import watch
+from traceflow import watch, watch_block, watch_class
 
 print("=" * 55)
 print("  1. RECURSIVE CALL TREE")
@@ -132,6 +135,7 @@ def compute(x, y):
     total = x + y
     doubled = total * 2
     message = f"Result: {doubled}"
+    del message
     return doubled
 
 compute(5, 3)
@@ -163,8 +167,6 @@ print("\n" + "=" * 55)
 print("  12. CLASS-LEVEL DECORATOR")
 print("=" * 55)
 
-from traceflow import watch_class
-
 @watch_class(track_time=False)
 class DataProcessor:
     def __init__(self, data):
@@ -193,7 +195,6 @@ print("\n" + "=" * 55)
 print("  14. PYTHON LOGGING")
 print("=" * 55)
 
-import logging
 logging.basicConfig(level=logging.DEBUG, format="[LOG] %(message)s")
 test_logger = logging.getLogger("traceflow_test")
 
@@ -212,6 +213,7 @@ def compute_selective(a, b):
     total = a + b
     doubled = total * 2
     message = f'Result: {doubled}'
+    del message
     return doubled
 
 compute_selective(5, 3)
@@ -219,8 +221,6 @@ compute_selective(5, 3)
 print("\n" + "=" * 55)
 print("  16. CONTEXT MANAGER (watch_block)")
 print("=" * 55)
-
-from traceflow import watch_block
 
 with watch_block("Main Pipeline"):
     with watch_block("Step 1: Load Data"):
@@ -286,8 +286,6 @@ print("\n" + "=" * 55)
 print("  21. MULTI-THREADING (thread_safe=True)")
 print("=" * 55)
 
-import concurrent.futures
-
 @watch(thread_safe=True)
 def threaded_worker(worker_id):
     import time
@@ -317,7 +315,6 @@ async def run_async_compute():
         async_compute(10, 20)
     )
 
-import asyncio
 asyncio.run(run_async_compute())
 
 print("\n" + "=" * 55)

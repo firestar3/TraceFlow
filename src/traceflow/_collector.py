@@ -1,11 +1,12 @@
 """Bounded call recording for the command line. Never inspect frame locals."""
 
+from __future__ import annotations
+
 import dis
 import inspect
 import sys
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Optional
 from zipimport import zipimporter
 
 from ._sources import source_lookup, zip_origin
@@ -21,7 +22,7 @@ class Call:
     depth: int
     duration_ms: float = 0.0
     self_ms: float = 0.0
-    exception: Optional[str] = None
+    exception: str | None = None
 
 
 def _exit_opcode(frame):
@@ -124,6 +125,8 @@ class Recorder:
             if call.exception and (arg is not None or _normal_exit(frame)):
                 call.exception = None
             frame.f_trace_lines = lines
+            # Yield/await ends one segment. A resume starts a new one and
+            # may be filtered out by the depth or call limit.
             frame.f_trace = None
 
     def _in_call(self, frame, event, arg):
@@ -136,8 +139,6 @@ class Recorder:
         elif event == "return":
             self._last_return = perf_counter()
             self._finish(self._last_return, frame, arg)
-            # Yield/await ends one segment. A resume starts a new one and
-            # may be filtered out by the depth or call limit.
             if self.truncated:
                 self._stop_if_idle()
             return None

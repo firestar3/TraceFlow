@@ -44,8 +44,8 @@ Both tests should pass. Why leaves the first report in place.
 
 ## Find a failing order
 
-In the development build, install `python -m pip install ".[pytest]"` from
-this checkout. Add `--traceflow-shuffle=auto` to try another order. To
+Install TraceFlow 2.1 or later with `python -m pip install --upgrade "traceflow-py[pytest]"`.
+Add `--traceflow-shuffle=auto` to try another order. To
 repeat a run, pass the printed seed with the same test selection.
 
 ```bash

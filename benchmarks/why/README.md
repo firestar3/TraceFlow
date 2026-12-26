@@ -44,7 +44,7 @@ no timed study with developers or comparison of human debugging speed.
 
 ## Search with no matching state
 
-The development build adds two opt-in modes. In `bisect` the runner filters
+TraceFlow 2.1 adds two opt-in modes. In `bisect` the runner filters
 environment and module tracking to names absent from the projects. The known
 changes are hidden. Each original earlier test runs once in each of three
 positions alongside the two unrelated passing tests, followed by the same

@@ -28,7 +28,7 @@ def _check_symbol(filename, name):
 
 def _validate_call(call, stack_size, known):
     if not isinstance(call, dict):
-        raise ValueError("expected a call object")
+        raise TypeError("expected a call object")
     key = call.get("filename"), call.get("name")
     if type(key[0]) is not str or type(key[1]) is not str or key not in known:
         _check_symbol(*key)
@@ -91,7 +91,7 @@ def _summarize(path, side):
     for index, call in enumerate(data["calls"], 1):
         try:
             key = _validate_call(call, len(stack), functions)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise ValueError(f"{side} report, call {index}: {exc}") from None
 
         # The recorder appends on entry. Popping to this depth leaves the direct caller.

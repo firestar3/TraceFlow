@@ -5,8 +5,8 @@ short calls. It samples Python stacks on a timer. The existing `traceflow`
 command records calls and exceptions individually and can answer questions
 about exact counts.
 
-These commands use the development build. Run `python -m pip install .`
-in an isolated environment from the checkout to try them.
+Install TraceFlow 2.1 or later in your virtual environment with
+`python -m pip install --upgrade traceflow-py`.
 
 ## Open a profile
 

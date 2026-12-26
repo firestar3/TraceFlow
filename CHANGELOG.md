@@ -1,6 +1,11 @@
 # TraceFlow releases
 
-## Unreleased
+## 2.1.0 · December 26, 2026
+
+Find the slow line in a long-running script with
+`traceflow --profile --demo --html profile.html`. For a test that fails
+only in the full suite, use `--traceflow=why --traceflow-verify --traceflow-bisect`
+to search earlier tests. Only enable verification where tests are safe to repeat.
 
 - `traceflow --profile` samples Python stacks and reports hot lines, callers and
   worker threads. Use `traceflow.profiling.Profiler` to measure a block.
@@ -19,6 +24,8 @@
   and releases its hook after the call limit and the last open call.
 - Decorated calls respect existing debugger hooks. Background tasks can keep
   printing after the decorated parent returns.
+- Decorators reuse signature information for calls with positional and
+  keyword arguments. Captured output is assembled once per line.
 - Profile collection handles concurrent starts and stops. Reports use less
   temporary memory, and timing budgets are independent of the application's
   decimal precision.

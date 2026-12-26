@@ -59,9 +59,8 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             fail()
         self.assertEqual(tracemalloc.is_tracing(), self.was_tracing)
-        with self.assertRaises(KeyboardInterrupt):
-            with watch_block("interrupted", track_memory=True):
-                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt), watch_block("interrupted", track_memory=True):
+            raise KeyboardInterrupt
         self.assertEqual(tracemalloc.is_tracing(), self.was_tracing)
         self.assertEqual(self.output.getvalue().count(" MB]"), 2)
 
@@ -107,12 +106,11 @@ class MemoryTests(unittest.TestCase):
     def test_sample_failure_releases_measurement(self):
         from traceflow._memory import finish_memory, start_memory
 
-        with patch.object(tracemalloc, "get_traced_memory", side_effect=MemoryError):
-            with self.assertRaises(MemoryError):
-                start_memory()
+        failing_sample = patch.object(tracemalloc, "get_traced_memory", side_effect=MemoryError)
+        with failing_sample, self.assertRaises(MemoryError):
+            start_memory()
         self.assertEqual(tracemalloc.is_tracing(), self.was_tracing)
         start = start_memory()
-        with patch.object(tracemalloc, "get_traced_memory", side_effect=MemoryError):
-            with self.assertRaises(MemoryError):
-                finish_memory(start)
+        with failing_sample, self.assertRaises(MemoryError):
+            finish_memory(start)
         self.assertEqual(tracemalloc.is_tracing(), self.was_tracing)

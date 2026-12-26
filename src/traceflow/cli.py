@@ -243,8 +243,7 @@ def main(argv=None):
         raise
     finally:
         sys.argv, sys.path = old_argv, old_path
-        # Keep partial reports on failure, without replacing a script's
-        # original exception or SystemExit with a file-writing error.
+        # Report errors must preserve the script's exception or exit status.
         try:
             if started:
                 output(opts, script, recording, incomplete)

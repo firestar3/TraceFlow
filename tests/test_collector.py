@@ -7,7 +7,6 @@ from pathlib import Path
 from traceflow._collector import Recorder
 from traceflow.cli import _tree
 
-
 SCRIPT = Path(__file__).resolve()
 
 
@@ -26,7 +25,7 @@ class RecorderTests(unittest.TestCase):
             try:
                 relay()
             except LookupError:
-                return None
+                return
 
         previous = sys.gettrace()
         with Recorder(SCRIPT) as trace:
@@ -54,6 +53,7 @@ class RecorderTests(unittest.TestCase):
         first, inner, a, b, c, last = trace.calls
         self.assertAlmostEqual(first.duration_ms, sum(x.self_ms for x in trace.calls[:-1]))
         self.assertAlmostEqual(inner.duration_ms, inner.self_ms + a.duration_ms + b.duration_ms)
+        self.assertEqual(c.duration_ms, c.self_ms)
         self.assertEqual(last.duration_ms, last.self_ms)
         with redirect_stderr(io.StringIO()) as stream:
             _tree(trace.calls)

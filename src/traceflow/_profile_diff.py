@@ -53,7 +53,7 @@ def summarize(data):
             callers[leaf][symbols[stack[-2]]] += weight
     totals = {"samples": len(samples), "sampled_ms": sum(weights.values()) / 1000,
               "elapsed_ms": duration / 1000, "interval_ms": interval, "threads": threads,
-              **observation_stats(samples)}
+              **observation_stats(samples, threads=threads)}
     return totals, {key: (us, observations[key]) for key, us in weights.items()}, callers
 
 

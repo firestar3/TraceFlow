@@ -22,10 +22,9 @@ class BlockTests(unittest.TestCase):
             with block as outer:
                 self.assertIs(outer, block)
                 print("before", end="")
-                with self.assertRaises(ValueError):
-                    with block:
-                        print("inner")
-                        raise ValueError("failed")
+                with self.assertRaises(ValueError), block:
+                    print("inner")
+                    raise ValueError("failed")
                 self.assertEqual(output.getvalue(), "")
                 print(" after")
             self.assertIs(sys.stdout, output)

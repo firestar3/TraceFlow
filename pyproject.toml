@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "traceflow-py"
-version = "2.1.0.dev0"
+version = "2.1.0"
 description = "Find pytest order dependencies and Python performance bottlenecks with call traces, flame graphs and CI comparisons."
 readme = "README.md"
 license = { text = "MIT License" }

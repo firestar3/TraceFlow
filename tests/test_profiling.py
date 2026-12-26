@@ -36,6 +36,15 @@ def sampler(threads=False, limit=100):
 
 
 class SampleTests(unittest.TestCase):
+    def test_single_thread_statistics_match_distinct_ticks(self):
+        samples = []
+        for end in [*range(1, 22), 500]:
+            self.assertEqual(observation_stats(samples, threads=False), observation_stats(samples))
+            samples.append({"end_us": end, "weight_us": end if end == 500 else 1})
+        result = observation_stats(samples, threads=False)
+        self.assertEqual(result, observation_stats(samples))
+        self.assertIn("One interval", result["warnings"][0])
+
     def test_threads_at_one_instant_do_not_count_as_independent_observations(self):
         ticks = [{"thread": n, "end_us": 100, "weight_us": 100} for n in range(30)]
         stats = observation_stats(ticks)

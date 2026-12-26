@@ -10,6 +10,43 @@ from traceflow import watch, watch_block
 
 
 class DecoratorAuditTests(unittest.TestCase):
+    def test_mixed_calls_keep_signature_order_defaults_and_nested_masks(self):
+        @watch(export_json=True, mask_args=["key", "token"], track_return=False)
+        def fetch(user, page=1, *, key, debug=False, **options):
+            return user, page, key, debug, options
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(fetch("ann", token="secret", key="private"),
+                             ("ann", 1, "private", False, {"token": "secret"}))
+            fetch(debug=True, page=3, key="private", user="bob")
+        self.assertNotIn("secret", output.getvalue())
+        self.assertNotIn("private", output.getvalue())
+        first, second = (json.loads(line)["args"] for line in output.getvalue().splitlines())
+        self.assertEqual(list(first), ["user", "page", "key", "debug", "options"])
+        self.assertEqual(first, {"user": "'ann'", "page": "1", "key": "***",
+                                 "debug": "False", "options": "{'token': '***'}"})
+        self.assertEqual(second, {"user": "'bob'", "page": "3", "key": "***",
+                                  "debug": "True", "options": "{}"})
+
+    def test_invalid_mixed_calls_hide_all_arguments_and_keep_type_errors(self):
+        @watch(export_json=True, mask_args=["key"])
+        def fetch(user, *, key):
+            return user
+
+        with redirect_stdout(io.StringIO()) as output:
+            for args, kwargs in [
+                (("secret",), {"key": "secret", "user": "secret"}),
+                (("secret", "secret"), {"key": "secret"}),
+                (("secret",), {}),
+                (("secret",), {"key": "secret", "other": "secret"}),
+            ]:
+                with self.assertRaises(TypeError):
+                    fetch(*args, **kwargs)
+        for line in output.getvalue().splitlines():
+            record = json.loads(line)
+            self.assertEqual(record["exception"], "TypeError")
+            self.assertEqual(set(record["args"].values()), {"***"})
+
     def test_small_limits_bound_both_values_and_results(self):
         for limit in (1, 2, 3, 4):
             @watch(export_json=True, truncate_len=limit)

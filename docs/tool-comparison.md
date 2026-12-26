@@ -1,6 +1,6 @@
 # Choosing a Python diagnostic tool
 
-The TraceFlow development build focuses on local investigation. A developer
+TraceFlow 2.1 focuses on local investigation. A developer
 can start with a slow script or a failing suite, inspect an offline report,
 then compare a fix or verify a test order. Its runtime stays standard-library
 only. The pytest plugin requires pytest 7 or newer.

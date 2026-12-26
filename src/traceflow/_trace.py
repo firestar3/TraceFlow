@@ -1,8 +1,11 @@
 """Per-invocation state for traced calls and named blocks."""
 
+from __future__ import annotations
+
 import time
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable
 
 from ._memory import finish_memory, start_memory
 from ._output import LogBuffer, Output, PrintCapture
@@ -21,10 +24,9 @@ def continuation(level):
 
 def _exception_message(exc):
     """Formatting an exception must not replace the original error."""
-    try:
+    with suppress(Exception):
         return str(exc)
-    except Exception:
-        return "<str error>"
+    return "<str error>"
 
 
 @dataclass(frozen=True)
@@ -35,8 +37,8 @@ class TraceOptions:
     capture_prints: bool
     export_json: bool
     buffered: bool
-    format_result: Optional[Callable] = None
-    assert_return: Optional[Callable] = None
+    format_result: Callable | None = None
+    assert_return: Callable | None = None
 
 
 class Trace:
@@ -107,7 +109,7 @@ class Trace:
         if check is not None:
             try:
                 failed = not check(self.result)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001
                 message = _exception_message(error)
                 if record is not None:
                     record["assert_return_error"] = message

@@ -2,6 +2,7 @@
 
 import sys
 import threading
+from operator import itemgetter
 from time import perf_counter_ns
 from zipimport import zipimporter
 
@@ -18,8 +19,7 @@ def label(text):
     return text if text.isprintable() else "".join(c if c.isprintable() else "?" for c in text)
 
 
-def observation_stats(samples):
-    """Chronological samples from the same tick share a single interval."""
+def _shared_intervals(samples):
     previous = None
     count = elapsed = longest = 0
     for sample in samples:
@@ -32,6 +32,18 @@ def observation_stats(samples):
         elapsed += weight
         if weight > longest:  # noqa: PLR1730
             longest = weight
+    return count, elapsed, longest
+
+
+def observation_stats(samples, *, threads=True):
+    """Chronological samples from the same tick share a single interval."""
+    if threads:
+        count, elapsed, longest = _shared_intervals(samples)
+    else:
+        count = len(samples)
+        weight = itemgetter("weight_us")
+        elapsed = sum(map(weight, samples))
+        longest = max(map(weight, samples), default=0)
     warnings = []
     if 0 < count < 20:
         warnings.append("Few samples. Use a longer workload or exact tracing for short calls.")
@@ -133,7 +145,7 @@ class Sampler:
     def report(self, title, incomplete):
         return {
             "schema": "traceflow.profile/1", "title": label(title),
-            **observation_stats(self.samples),
+            **observation_stats(self.samples, threads=self.threads),
             "interval_ms": self.interval_ms, "duration_us": self.duration_us,
             "threads": self.threads, "incomplete": incomplete,
             "truncated": bool(self.limits), "limits": sorted(self.limits),

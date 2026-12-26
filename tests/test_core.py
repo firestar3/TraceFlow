@@ -16,15 +16,14 @@ def records(stream):
 class WatchTests(unittest.TestCase):
     def test_decorator_and_block_keep_distinct_text_and_json_formats(self):
         for as_json in (False, True):
-            options = dict(track_time=False, export_json=as_json)
+            options = {"track_time": False, "export_json": as_json}
 
             @watch(assert_return=lambda result: result > 0, track_return=False, **options)
             def count(n=0):
                 return n
 
-            with redirect_stdout(io.StringIO()) as output:
-                with watch_block(42, **options):
-                    self.assertEqual(count(), 0)
+            with redirect_stdout(io.StringIO()) as output, watch_block(42, **options):
+                self.assertEqual(count(), 0)
 
             if as_json:
                 call, block = records(output)
@@ -72,10 +71,10 @@ class WatchTests(unittest.TestCase):
         def login(password, **options):
             password = "secret2"
             options["other"] = 2
-            return True
+            return password == "secret2"
 
         with redirect_stdout(io.StringIO()) as output:
-            login("secret1", token="secret3")
+            self.assertTrue(login("secret1", token="secret3"))
         self.assertNotIn("secret", output.getvalue())
         self.assertIn("other", output.getvalue())
 
@@ -106,9 +105,8 @@ class WatchTests(unittest.TestCase):
         def fail():
             raise error
 
-        with redirect_stdout(io.StringIO()) as output:
-            with self.assertRaises(CustomError) as caught:
-                fail()
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(CustomError) as caught:
+            fail()
         self.assertIs(caught.exception, error)
         record, = records(output)
         self.assertEqual(record["exception"], "CustomError")

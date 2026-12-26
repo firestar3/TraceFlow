@@ -1,8 +1,8 @@
 import json
-from decimal import Inexact, localcontext
-from pathlib import Path
 import tempfile
 import unittest
+from decimal import Inexact, localcontext
+from pathlib import Path
 
 from traceflow._diff import compare
 

@@ -72,26 +72,24 @@ class ExportTests(unittest.TestCase):
             with self.assertRaises(LookupError) as caught:
                 fail(error)
             self.assertIs(caught.exception, error)
-            with self.assertRaises(LookupError) as caught:
-                with watch_block("step", export_path=self.root, export_json=True):
-                    raise error
+            block = watch_block("step", export_path=self.root, export_json=True)
+            with self.assertRaises(LookupError) as caught, block:
+                raise error
             self.assertIs(caught.exception, error)
 
     def test_logger_takes_precedence_over_export(self):
-        stream = io.StringIO()
-        logger = logging.Logger("test")
-        logger.addHandler(logging.StreamHandler(stream))
-        options = dict(export_path=self.root, logger=logger, track_time=False)
+        logger = logging.getLogger(self.id())
+        options = {"export_path": self.root, "logger": logger, "track_time": False}
 
         @watch(**options)
         def work():
             return 1
 
-        with warnings.catch_warnings(record=True) as caught:
+        with warnings.catch_warnings(record=True) as caught, self.assertLogs(logger, "DEBUG") as logs:
             warnings.simplefilter("always")
             with watch_block("step", **options):
                 work()
         self.assertEqual(caught, [])
-        self.assertEqual(stream.getvalue().splitlines(), [
+        self.assertEqual([record.getMessage() for record in logs.records], [
             "step", "├── work()", "│   └── return 1", "└── done",
         ])

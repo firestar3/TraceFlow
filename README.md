@@ -4,7 +4,7 @@
 [![Downloads](https://api.pepy.tech/badge/traceflow-py)](https://pepy.tech/projects/traceflow-py)
 [![Tests](https://github.com/firestar3/TraceFlow/actions/workflows/test.yml/badge.svg)](https://github.com/firestar3/TraceFlow/actions/workflows/test.yml)
 
-**Which passing test broke your failing test?** TraceFlow 2.0 follows shared state
+**Which passing test broke your failing test?** TraceFlow follows shared state
 across pytest tests and checks whether a short sequence reproduces the failure.
 The report opens offline and shows where to start debugging.
 
@@ -13,10 +13,8 @@ You can still [compare performance between two runs](#catch-a-regression-before-
 [trace a script without editing it](#trace-your-own-project).
 The CLI and decorators use only the Python standard library.
 
-**Development preview.** This checkout adds [sampling and flame graphs](#find-a-hot-line),
+**New in 2.1** — [sampling and flame graphs](#find-a-hot-line),
 Speedscope timelines and a [search for hidden test dependencies](#find-a-test-order-dependency).
-Install the checkout in a virtual environment with `python -m pip install ".[pytest]"`.
-The new options are separate from the published 2.0.0 release.
 
 ## Find a test order dependency
 
@@ -51,12 +49,12 @@ and both tests pass. Source-level events depend on CPython 3.12+ and available
 monitoring slots. Earlier versions can compare state and verify the pair.
 
 [Try the example and its fix](https://github.com/firestar3/TraceFlow/blob/main/docs/why.md)
-· [Download the sample report](https://github.com/firestar3/TraceFlow/releases/download/v2.0.0/why.html)
+· [Download the sample report](https://github.com/firestar3/TraceFlow/releases/download/v2.1.0/why.html)
 · [See the 20-case benchmark](https://github.com/firestar3/TraceFlow/tree/main/benchmarks/why)
 
-If no state change explains the failure, the development build can try
+If no state change explains the failure, TraceFlow can try
 a short sequence of earlier tests and remove unrelated steps. In a disposable
-checkout, the [cart example](examples/cart_order.py) needs two earlier tests
+checkout, the [cart example](https://github.com/firestar3/TraceFlow/blob/main/examples/cart_order.py) needs two earlier tests
 to trigger the failure. This command deliberately exits with status 1.
 
 ```bash
@@ -65,15 +63,16 @@ python -m pytest --traceflow=why --traceflow-verify --traceflow-bisect examples/
 
 To look for order problems, use `--traceflow=why --traceflow-shuffle=auto`
 and repeat the printed seed. Shuffling changes execution order. Only
-`--traceflow-verify` permits extra runs. Read the [replay limits](docs/why.md)
+`--traceflow-verify` permits extra runs. Read the [replay limits](https://github.com/firestar3/TraceFlow/blob/main/docs/why.md)
 before using it with a real suite.
 
 ## Find a hot line
 
-For a long-running script, sample stacks with the development build.
+For a long-running script, sample stacks with `--profile`.
 Try the bundled checkout first.
 
 ```bash
+python -m pip install --upgrade traceflow-py
 traceflow --profile --demo --html profile.html --json profile.json
 traceflow --profile --threads --root . --html workers.html app.py
 ```

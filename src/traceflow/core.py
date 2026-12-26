@@ -4,6 +4,7 @@ import functools
 import inspect
 import sys as _sys
 import threading as _threading
+from contextlib import suppress
 
 from ._output import Output
 from ._scope import ScopedValue
@@ -14,6 +15,7 @@ _enabled = True
 # A shared block needs one entry per nested use, including disabled entries.
 _block_entries = ScopedValue("traceflow_blocks")
 _async_trace_state = _threading.local()
+_ignore_repr_error = suppress(Exception)
 
 
 class _VariableTrace:
@@ -63,6 +65,44 @@ def disable():
 def is_enabled():
     """Return whether tracing is currently enabled."""
     return _enabled
+
+
+def _keyword_binder(signature):
+    names = []
+    defaults = {}
+    positional_count = 0
+    extras = None
+    for param in signature.parameters.values():
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.VAR_POSITIONAL):
+            return None
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            extras = param.name
+            continue
+        if param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD:
+            positional_count += 1
+        names.append(param.name)
+        if param.default is not inspect.Parameter.empty:
+            defaults[param.name] = param.default
+
+    def bind(args, kwargs):
+        if len(args) > positional_count:
+            return None
+        values = dict(zip(names, args))
+        remaining = kwargs.copy()
+        for name in names[len(args):]:
+            if name in remaining:
+                values[name] = remaining.pop(name)
+            elif name in defaults:
+                values[name] = defaults[name]
+            else:
+                return None
+        if remaining and (extras is None or not remaining.keys().isdisjoint(values)):
+            return None
+        if extras is not None:
+            values[extras] = remaining
+        return values
+
+    return bind
 
 
 def watch(
@@ -129,10 +169,10 @@ def watch(
         )
 
     mask_set = set(mask_args or ())
-    try:
+    signature = None
+    with suppress(Exception):
         signature = inspect.signature(func)
-    except Exception:
-        signature = None
+    bind_keywords = _keyword_binder(signature) if type(signature) is inspect.Signature else None
     positional = None
     if signature is not None and all(
         p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
@@ -142,9 +182,10 @@ def watch(
 
     def _get_repr(val):
         """Return a repr string for *val*, truncated to *truncate_len* characters."""
-        try:
+        s = None
+        with _ignore_repr_error:
             s = repr(val)
-        except Exception:
+        if s is None:
             return "<repr error>"
         if truncate_len and len(s) > truncate_len:
             if truncate_len <= 3:
@@ -164,17 +205,20 @@ def watch(
     def _get_masked_args(args, kwargs):
         if not kwargs and positional is not None and len(args) == len(positional):
             return {k: _format_arg(k, v) for k, v in zip(positional, args)}
-        try:
-            bound = signature.bind(*args, **kwargs) if signature is not None else None
-        except TypeError:
-            bound = None
-        if bound is None:
+        arguments = None
+        if bind_keywords is not None:
+            arguments = bind_keywords(args, kwargs)
+        elif signature is not None:
+            with suppress(TypeError):
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                arguments = bound.arguments
+        if arguments is None:
             # Without a reliable binding, any value could be a masked argument.
             raw = {f"pos_{i}": a for i, a in enumerate(args)}
             raw.update(kwargs)
             return {k: "***" if mask_set else _get_repr(v) for k, v in raw.items()}
-        bound.apply_defaults()
-        return {k: _format_arg(k, v) for k, v in bound.arguments.items()}
+        return {k: _format_arg(k, v) for k, v in arguments.items()}
 
     is_async = inspect.iscoroutinefunction(func)
     options = TraceOptions(

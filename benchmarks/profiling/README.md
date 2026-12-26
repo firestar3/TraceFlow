@@ -10,8 +10,8 @@ same result and that complete traces fit the configured limit.
 ## Reproduce
 
 From a checkout, in an isolated virtual environment with CPython 3.12,
-install the development version, an optional comparison tool and a separate
-copy of the published TraceFlow release.
+install this checkout, an optional comparison tool and a separate
+copy of TraceFlow 2.0.0.
 
 ```bash
 python -m pip install . pyinstrument==5.1.4
@@ -30,7 +30,7 @@ use different observation mechanisms, so counts need not match.
 ## Local observations
 
 Median elapsed milliseconds over nine rounds on Windows, CPython 3.12.10.
-The development build is `2.1.0.dev0`. The columns are independent
+These historical measurements used `2.1.0.dev0`. The columns are independent
 workloads. Lower elapsed time means less time spent in that run.
 
 | Mode | Tiny calls | Compute | Waiting |
