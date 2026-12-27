@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from ._memory import finish_memory, start_memory
-from ._output import LogBuffer, Output, PrintCapture
+from ._output import LogBuffer, Output, PrintCapture, class_name
 from ._scope import ScopedValue
 
 depth = ScopedValue("depth", default=0)
@@ -25,7 +25,7 @@ def continuation(level):
 def _exception_message(exc):
     """Formatting an exception must not replace the original error."""
     with suppress(Exception):
-        return str(exc)
+        return str.__str__(str(exc))
     return "<str error>"
 
 
@@ -114,7 +114,7 @@ class Trace:
                 if record is not None:
                     record["assert_return_error"] = message
                 else:
-                    self._warn(f"raised {type(error).__name__}: {message}")
+                    self._warn(f"raised {class_name(type(error))}: {message}")
             else:
                 if failed:
                     if record is not None:
@@ -146,7 +146,7 @@ class Trace:
         if memory is not None:
             record["memory_diff_mb"] = memory / (1024 * 1024)
         if exc is not None:
-            record["exception"] = type(exc).__name__
+            record["exception"] = class_name(type(exc))
             record["exception_msg"] = _exception_message(exc)
         elif self.args is not None:
             record["return"] = self._return_value(record)
@@ -154,7 +154,7 @@ class Trace:
 
     def _write_text(self, exc, elapsed, memory):
         if exc is not None:
-            message = f"{type(exc).__name__}: {_exception_message(exc)}"
+            message = f"{class_name(type(exc))}: {_exception_message(exc)}"
         elif self.args is None:
             message = "done"
         else:

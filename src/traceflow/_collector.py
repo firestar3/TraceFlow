@@ -9,9 +9,8 @@ from dataclasses import dataclass
 from time import perf_counter
 from zipimport import zipimporter
 
+from ._output import class_name
 from ._sources import source_lookup, zip_origin
-
-_TYPE_NAME = type.__dict__["__name__"].__get__
 
 
 @dataclass
@@ -131,7 +130,7 @@ class Recorder:
 
     def _in_call(self, frame, event, arg):
         if event == "exception":
-            self._stack[-1][0].exception = _TYPE_NAME(arg[0])
+            self._stack[-1][0].exception = class_name(arg[0])
             if arg[0] is not GeneratorExit and _exit_opcode(frame).startswith("YIELD_"):
                 frame.f_trace_lines = True
         elif event == "line":

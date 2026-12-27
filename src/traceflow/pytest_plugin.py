@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from ._output import class_name
+
 
 def _positive(value):
     limit = int(value)
@@ -167,7 +169,7 @@ class _Reports:
         try:
             page = _save(self.directory, item, recording)
         except (OSError, ValueError) as error:
-            self.errors.add(type(error).__name__)
+            self.errors.add(class_name(type(error)))
             return
         self.saved += 1
         report.sections.append(("TraceFlow", str(page)))

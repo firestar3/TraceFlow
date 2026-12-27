@@ -128,6 +128,44 @@ class WatchTests(unittest.TestCase):
         self.assertNotIn("secret", output.getvalue())
         self.assertIn("'retry': True", output.getvalue())
 
+    def test_masked_keyword_locals_cannot_relabel_private_values(self):
+        class Remapped(dict):
+            def items(self):
+                return (("debug", self["token"]),)
+
+        @watch(mask_args=["token"], track_vars=["options"], track_return=False)
+        def configure(**options):
+            options = Remapped(options)
+            return options["token"]
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(configure(token="hidden-text", retry=True), "hidden-text")
+        self.assertIn("'retry': True", output.getvalue())
+        self.assertNotIn("hidden-text", output.getvalue())
+
+    def test_repr_subclass_and_class_property_cannot_interrupt_a_call(self):
+        class Text(str):
+            def __len__(self):
+                raise RuntimeError("called custom length")
+
+        class Item:
+            @property
+            def __class__(self):
+                raise RuntimeError("inspected a class property")
+
+            def __repr__(self):
+                return Text("abcdefgh")
+
+        @watch(mask_args=["token"], truncate_len=5, track_time=False)
+        def echo(item, token):
+            return item
+
+        item = Item()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertIs(echo(item, "hidden-text"), item)
+        self.assertEqual(output.getvalue().count("ab..."), 2)
+        self.assertNotIn("hidden-text", output.getvalue())
+
     def test_repr_failure_preserves_result_and_does_not_unmask_arguments(self):
         class Broken:
             def __repr__(self):
@@ -161,6 +199,33 @@ class WatchTests(unittest.TestCase):
         record, = records(output)
         self.assertEqual(record["exception"], "CustomError")
         self.assertEqual(record["exception_msg"], "<str error>")
+
+    def test_exception_metaclass_and_string_formatting_cannot_hide_an_error(self):
+        class Meta(type):
+            @property
+            def __name__(cls):
+                raise RuntimeError("inspected a metaclass property")
+
+        class Text(str):
+            def __format__(self, spec):
+                raise RuntimeError("called a custom formatter")
+
+        class OriginalError(Exception, metaclass=Meta):
+            def __str__(self):
+                return Text("original message")
+
+        error = OriginalError()
+        for as_json in (False, True):
+            with self.subTest(as_json=as_json), redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(Exception) as caught, watch_block("task", export_json=as_json):
+                    raise error
+                self.assertIs(caught.exception, error)
+                if as_json:
+                    record, = records(output)
+                    self.assertEqual(record["exception"], "OriginalError")
+                    self.assertEqual(record["exception_msg"], "original message")
+                else:
+                    self.assertIn("OriginalError: original message", output.getvalue())
 
     def test_nested_json_prints_and_partial_lines(self):
         @watch(capture_prints=True, export_json=True)

@@ -8,6 +8,7 @@ from types import FunctionType, MethodType
 
 import pytest
 
+from .._output import class_name
 from .model import Sources, Test, command, printable, references, signature
 from .monitor import Monitor
 from .order import shuffle
@@ -46,7 +47,7 @@ class Why:
         try:
             yield
         except Exception as error:  # noqa: BLE001
-            self.errors.add(stage + " " + type(error).__name__)
+            self.errors.add(stage + " " + class_name(type(error)))
             if stop:
                 self._stop()
 

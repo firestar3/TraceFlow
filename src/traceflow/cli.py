@@ -12,6 +12,7 @@ from types import ModuleType
 from . import __version__
 from ._collector import Recorder
 from ._exit import successful_exit
+from ._output import print_text
 from ._report import render_html, render_json
 
 
@@ -110,7 +111,7 @@ def _parse(argv):
 
 
 def _say(message):
-    print(message, file=sys.stderr)
+    print_text(message, file=sys.stderr)
 
 
 def _write(dest, text, force):

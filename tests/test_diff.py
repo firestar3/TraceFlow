@@ -1,10 +1,13 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from decimal import Inexact, localcontext
 from pathlib import Path
 
 from traceflow._diff import compare
+from traceflow._diff_cli import main as diff_main
 
 
 def call(name="lookup", depth=0, duration=1, own=None, **fields):
@@ -32,6 +35,14 @@ class DiffTests(unittest.TestCase):
 
     def diff(self, **limits):
         return compare(self.before, self.after, **limits)
+
+    def test_ascii_output_preserves_the_budget_exit_status(self):
+        save(self.after, [call("café")])
+        raw = io.BytesIO()
+        args = [str(self.before), str(self.after), "--fail-on-extra-calls", "0"]
+        with io.TextIOWrapper(raw, encoding="ascii", write_through=True) as stream, redirect_stdout(stream):
+            self.assertEqual(diff_main(args), 1)
+            self.assertIn(r"caf\xe9()", raw.getvalue().decode("ascii"))
 
     def test_shifted_lines_recursion_and_multiple_roots(self):
         save(self.after, [

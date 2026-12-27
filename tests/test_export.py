@@ -15,6 +15,26 @@ class ExportTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    def test_ascii_stream_preserves_application_result_and_exception(self):
+        error = ValueError("café")
+
+        @watch(track_time=False)
+        def echo(value):
+            if value is None:
+                raise error
+            return value
+
+        raw = io.BytesIO()
+        with io.TextIOWrapper(raw, encoding="ascii", write_through=True) as stream, redirect_stdout(stream):
+            self.assertEqual(echo("café"), "café")
+            with self.assertRaises(ValueError) as caught:
+                echo(None)
+            self.assertIs(caught.exception, error)
+            self.assertEqual(raw.getvalue().decode("ascii").splitlines(), [
+                r"echo(value='caf\xe9')", r"`-- return 'caf\xe9'",
+                "echo(value=None)", r"`-- ValueError: caf\xe9",
+            ])
+
     def test_warn_once_per_failure_and_resume_after_recovery(self):
         path = self.root / "missing" / "trace.log"
 
@@ -55,6 +75,24 @@ class ExportTests(unittest.TestCase):
         self.assertIsInstance(caught[0].message, RuntimeWarning)
         self.assertIn(self.root.name, str(caught[0].message))
         self.assertNotIn("private", str(caught[0].message))
+
+    def test_unprintable_export_path_warns_once_and_keeps_the_result(self):
+        class Destination:
+            def __fspath__(self):
+                raise PermissionError("denied")
+
+            def __str__(self):
+                raise RuntimeError("unprintable")
+
+        @watch(export_path=Destination())
+        def fetch():
+            return 42
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            self.assertEqual(fetch(), 42)
+        self.assertEqual(len(caught), 1)
+        self.assertIn("<export path> (PermissionError)", str(caught[0].message))
 
     def test_warnings_as_errors_preserve_results_and_original_exceptions(self):
         @watch(export_path=self.root)

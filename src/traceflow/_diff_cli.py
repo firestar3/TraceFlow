@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from ._diff import compare
+from ._output import print_text
 from .cli import _positive
 
 
@@ -109,5 +110,5 @@ def main(argv):
         if opts.markdown:
             print("## TraceFlow comparison\n")
         for line in _lines(result, opts.limit):
-            print("    " + line if opts.markdown else line)
+            print_text("    " + line if opts.markdown else line)
     return int(result["failed"])

@@ -15,7 +15,6 @@ _enabled = True
 # A shared block needs one entry per nested use, including disabled entries.
 _block_entries = ScopedValue("traceflow_blocks")
 _async_trace_state = _threading.local()
-_ignore_repr_error = suppress(Exception)
 
 
 class _VariableTrace:
@@ -200,6 +199,10 @@ def watch(
     with suppress(Exception):
         signature = inspect.signature(func)
     bind_keywords = _keyword_binder(signature) if type(signature) is inspect.Signature else None
+    keyword_name = None
+    if mask_set and signature is not None:
+        keyword_name = next((p.name for p in signature.parameters.values()
+                             if p.kind is inspect.Parameter.VAR_KEYWORD), None)
     positional = None
     if signature is not None and all(
         p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
@@ -209,11 +212,12 @@ def watch(
 
     def _get_repr(val):
         """Return a repr string for *val*, truncated to *truncate_len* characters."""
-        s = None
-        with _ignore_repr_error:
+        try:
             s = repr(val)
-        if s is None:
+        except Exception:  # noqa: BLE001
             return "<repr error>"
+        if type(s) is not str:
+            s = str.__str__(s)
         if truncate_len and len(s) > truncate_len:
             if truncate_len <= 3:
                 return "..."[:truncate_len]
@@ -221,12 +225,18 @@ def watch(
         return s
 
     def _format_arg(name, value, *, keyword_locals=None):
-        if name in mask_set:
-            return "***"
-        if mask_set and isinstance(value, dict):
-            param = signature.parameters.get(name) if signature is not None else None
-            if name == keyword_locals or (param is not None and param.kind is inspect.Parameter.VAR_KEYWORD):
-                value = {k: "***" if k in mask_set else v for k, v in value.items()}
+        if mask_set:
+            if name in mask_set:
+                return "***"
+            if name == keyword_locals or name == keyword_name:
+                if type(value) is not dict:
+                    return "***"
+                public = {}
+                for key, item in value.items():
+                    if type(key) is not str:
+                        return "***"
+                    public[key] = "***" if key in mask_set else item
+                value = public
         return _get_repr(value)
 
     def _get_masked_args(args, kwargs):

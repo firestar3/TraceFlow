@@ -3,12 +3,23 @@
 import sys as _sys
 import threading as _threading
 import warnings
+from contextlib import suppress
 
 from ._scope import ScopedValue
 
 _print_capturer_active = ScopedValue('print_capturer_active')
 _log_buffer = ScopedValue('log_buffer')
 _stdout_lock = _threading.Lock()
+class_name = type.__dict__["__name__"].__get__
+_ASCII_TREE = str.maketrans({"│": "|", "├": "+", "└": "`", "─": "-", "·": "*"})
+
+
+def print_text(message, file=None):
+    try:
+        print(message, file=file)
+    except UnicodeEncodeError:
+        text = message.translate(_ASCII_TREE).encode("ascii", "backslashreplace").decode("ascii")
+        print(text, file=file)
 
 
 def _emit(log, msg):
@@ -116,17 +127,17 @@ class Output:
         self._warned = False
 
     def __call__(self, message):
-        _emit(self._write, message)
-
-    def _write(self, message):
         if self.logger is not None:
-            import logging
-            level = self.level if self.level is not None else logging.DEBUG
-            self.logger.log(level, message)
+            _emit(self._log, message)
         elif self.path:
-            self._append(message)
+            _emit(self._append, message)
         else:
-            print(message)
+            _emit(print_text, message)
+
+    def _log(self, message):
+        import logging
+        level = self.level if self.level is not None else logging.DEBUG
+        self.logger.log(level, message)
 
     def _append(self, message):
         try:
@@ -136,9 +147,12 @@ class Output:
             if self._warned:
                 return
             self._warned = True
+            destination = "<export path>"
+            with suppress(Exception):
+                destination = str.__str__(str(self.path))
             try:
                 warnings.warn(
-                    f"TraceFlow could not write to {self.path!s} ({type(error).__name__}). "
+                    f"TraceFlow could not write to {destination} ({class_name(type(error))}). "
                     "Trace output may be incomplete.",
                     RuntimeWarning,
                     stacklevel=2,
