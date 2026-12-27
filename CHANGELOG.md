@@ -1,6 +1,6 @@
 # TraceFlow releases
 
-## 2.1.0 · December 26, 2026
+## 2.1.0 · Unreleased
 
 Find the slow line in a long-running script with
 `traceflow --profile --demo --html profile.html`. For a test that fails
@@ -31,6 +31,15 @@ to search earlier tests. Only enable verification where tests are safe to repeat
   decimal precision.
 - Why distinguishes more changes to integers and containers, and keeps
   collecting from existing modules when it reaches the code limit.
+- Why follows replaced classes and modules, reuses unchanged snapshots and
+  records source lines for functions imported during earlier tests.
+  Incomplete or conflicting replay results cannot confirm a test order.
+- Argument masking follows wrapped parameters and hides custom mappings
+  assigned to `**kwargs` during variable tracing. Exceptions retain their
+  original type even when a custom formatter fails.
+- Trace output falls back to ASCII on streams that cannot encode the call tree.
+- Source builds use Flit Core to declare the MIT license in package metadata
+  while retaining Python 3.7 support. Runtime dependencies are unchanged.
 
 ## 2.0.0 · December 25, 2026
 

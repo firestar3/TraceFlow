@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=61.0"]
-build-backend = "setuptools.build_meta"
+requires = ["flit_core>=3.12,<4"]
+build-backend = "flit_core.buildapi"
 
 [project]
 name = "traceflow-py"
 version = "2.1.0"
 description = "Find pytest order dependencies and Python performance bottlenecks with call traces, flame graphs and CI comparisons."
 readme = "README.md"
-license = { text = "MIT License" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.7"
 authors = [
     { name = "Aarav Agarwal" }
@@ -64,9 +65,16 @@ Repository = "https://github.com/Firestar3/TraceFlow"
 Changelog = "https://github.com/Firestar3/TraceFlow/blob/main/CHANGELOG.md"
 Documentation = "https://github.com/Firestar3/TraceFlow#readme"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.flit.module]
+name = "traceflow"
 
-[tool.setuptools.package-data]
-traceflow = ["_report.html", "_profile.html"]
-"traceflow._why" = ["report.html"]
+[tool.flit.sdist]
+include = [
+    "CHANGELOG.md",
+    "docs/*.md",
+    "examples/**/*.py",
+    "tests/*.py",
+    "benchmarks/**/*.py",
+    "benchmarks/**/*.md",
+    "benchmarks/why/cases.json",
+]

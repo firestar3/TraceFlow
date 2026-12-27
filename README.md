@@ -49,7 +49,7 @@ and both tests pass. Source-level events depend on CPython 3.12+ and available
 monitoring slots. Earlier versions can compare state and verify the pair.
 
 [Try the example and its fix](https://github.com/firestar3/TraceFlow/blob/main/docs/why.md)
-· [Download the sample report](https://github.com/firestar3/TraceFlow/releases/download/v2.1.0/why.html)
+· [Download the sample report](https://github.com/firestar3/TraceFlow/releases/latest/download/why.html)
 · [See the 20-case benchmark](https://github.com/firestar3/TraceFlow/tree/main/benchmarks/why)
 
 If no state change explains the failure, TraceFlow can try
@@ -227,8 +227,10 @@ for examples of recursion, async tasks, memory tracking, masking and JSON Lines 
 
 **Handling sensitive data.** Decorators show arguments and results by default.
 Use `@watch(mask_args=["password", "token"], track_return=False)` to hide selected
-arguments and the result. This does not scrub arbitrary nested data, printed text,
-exception messages or copies of values in other local variables.
+arguments and the result. If a function replaces its `**kwargs` dictionary with
+a custom mapping, variable tracing hides that mapping when masking is enabled.
+Check printed text, exception messages, nested data and other local variables
+for copies of sensitive values before sharing a trace.
 
 ## Decorator reference
 
