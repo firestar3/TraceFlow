@@ -154,12 +154,15 @@ Module filters do not turn off process state tracking.
   environment changes, working directory, `sys.path`, `sys.platform`,
   `tracemalloc` activity, module globals, class attributes, replaced mocks,
   shallow built-in list, dict and set changes, and `lru_cache` size. Newly
-  discovered modules start with their first snapshot. A setting restored to
-  its initial state drops out of the history.
+  discovered modules start with their first snapshot. Why follows replacements
+  of a tracked module or class. A setting restored to its initial state drops
+  out of the history.
 - **CPython 3.12 and newer** can use local
   [monitoring events](https://docs.python.org/3/library/sys.monitoring.html)
   for environment access, direct global loads and stores, and selected direct
-  `tracemalloc` calls in loaded code. A fixture attribution includes its scope
+  `tracemalloc` calls in loaded code. When a test imports a module, Why can
+  record source locations for its functions starting with the next test.
+  A fixture attribution includes its scope
   when available. Why leaves existing debugger and profiler hooks alone.
   If both available tool slots are busy, it continues with boundary comparisons.
 - **Limits** include 128 namespaces, 4,096 bindings, 64 members per sampled
@@ -168,8 +171,9 @@ Module filters do not turn off process state tracking.
   prioritizes observed reads, then names on the failing path and recent changes.
   The name of a variable in a traceback is only a ranking hint. Reports list
   recording limits that were reached. Up to 100 failures are queued per session.
-- **Blind spots** include native code, dynamically imported or generated
-  functions, deep object graphs, mutations that leave the same cache size,
+- **Blind spots** include native code, changes before a module's first
+  snapshot, dynamically generated functions outside the tracked namespaces,
+  deep object graphs, mutations that leave the same cache size,
   identity reuse, other threads, files, databases and external services.
   Worker histories are separate. A class- or session-scoped fixture may
   intentionally keep a setting active. A changed setting can be unrelated.

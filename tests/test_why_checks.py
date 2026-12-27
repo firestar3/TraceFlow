@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -27,6 +28,36 @@ class Config:
 
 
 class VerificationTests(unittest.TestCase):
+    def test_only_complete_matching_phases_can_confirm_a_failure(self):
+        passed = {"setup": "passed", "call": "passed", "teardown": "passed"}
+        for phase in passed:
+            failure = dict(FAILURE, phase=phase)
+            phases = dict(passed, **{phase: "failed"})
+            if phase == "setup":
+                del phases["call"]
+            result = {"phases": phases, "failures": [failure]}
+            self.assertEqual(_classify({"exit": 1, "results": [result]}, failure), "same failure")
+            for missing in phases:
+                incomplete = {k: v for k, v in phases.items() if k != missing}
+                partial = dict(result, phases=incomplete)
+                self.assertEqual(_classify({"exit": 1, "results": [partial]}, failure), "inconclusive")
+
+    def test_invalid_replay_output_cannot_confirm_an_order(self):
+        passed = {"setup": "passed", "call": "passed", "teardown": "passed"}
+        failed = dict(passed, call="failed")
+        for status, result in (
+            (0, {"phases": passed, "failures": [FAILURE]}),
+            (1, {"phases": dict(passed, teardown="failed"), "failures": [FAILURE]}),
+            (2, {"phases": failed, "failures": [FAILURE]}),
+            (True, {"phases": failed, "failures": [FAILURE]}),
+            (1, {"phases": None, "failures": [FAILURE]}),
+            (1, {"phases": failed, "failures": []}),
+            (0, None),
+        ):
+            with self.subTest(status=status, result=result):
+                data = {"exit": status, "results": [result]}
+                self.assertEqual(_classify(data, FAILURE), "inconclusive")
+
     def test_mismatched_failure_sites_types_and_phases(self):
         for key, value in (("site", {"file": "sample.py", "line": 16}),
                            ("exception", "TypeError"), ("phase", "teardown")):
@@ -152,13 +183,45 @@ class MonitoringTests(unittest.TestCase):
             self.skipTest("monitoring is unavailable")
         key = ("global", __name__ + ".FAILURE")
         code = self.test_code_limit_does_not_stop_recording_when_a_global_is_restored.__code__
-        self.monitor.loads[key] = {code}
+        self.monitor.loads[key] = {id(code)}
         with patch("traceflow._why.monitor._MAX_CODES", len(self.monitor.targets)):
             self.state.changes[key] = object()
             self.monitor.begin()
             self.assertIn("code limit", self.state.limits)
-            self.assertNotIn(code, self.monitor.watching)
+            self.assertNotIn(id(code), self.monitor.watching)
             self.state.changes.clear()
             self.monitor.begin()
             with patch.dict(os.environ, {"TF_AFTER_LIMIT": "on"}):
                 self.assertIn(("env", "TF_AFTER_LIMIT"), self.monitor.writes)
+
+    def test_distinct_modules_with_equivalent_code_and_replaced_functions(self):
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+
+        def enable():
+            global active
+            active = True
+
+        names = [__name__ + ".first", __name__ + ".second"]
+        modules = {name: types.ModuleType(name) for name in names}
+        with patch.dict(sys.modules, modules):
+            for module in modules.values():
+                module.active = False
+                module.enable = types.FunctionType(enable.__code__.replace(), vars(module))
+            self.state.advance(RecordedTest("import", {}), {})
+            self.monitor.begin()
+            for module in modules.values():
+                module.enable()
+            self.assertEqual(set(self.monitor.writes), {("global", name + ".active") for name in names})
+            self.monitor.active = False
+            second = modules[names[1]]
+            old = second.enable
+            second.enable = types.FunctionType(enable.__code__.replace(), vars(second))
+            self.state.advance(RecordedTest("swap", {}), self.monitor.writes)
+            self.monitor.begin()
+            self.assertEqual(sys.monitoring.get_local_events(self.monitor.tool, old.__code__), 0)
+            old()
+            self.assertFalse(self.monitor.writes)
+            second.enable()
+            self.assertIn(("global", names[1] + ".active"), self.monitor.writes)

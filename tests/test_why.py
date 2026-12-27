@@ -163,6 +163,40 @@ class WhyTests(unittest.TestCase):
         self.assertEqual(report["candidates"], [])
         self.assertEqual(report["verdict"], "unconfirmed")
 
+    def test_late_import_tracks_only_changes_after_the_first_snapshot(self):
+        self.write("""
+            active = False
+            def enable():
+                global active
+                active = True
+            def enabled():
+                return active
+        """, "feature.py")
+        self.write("""
+            def test_import():
+                import feature
+                assert not feature.enabled()
+            def test_enable():
+                import feature
+                feature.enable()
+            def test_default():
+                import feature
+                assert not feature.enabled()
+        """)
+        self.run_tests("--traceflow-module=feature")
+        report, = self.reports()
+        candidate, = report["candidates"]
+        self.assertEqual(candidate["test"]["order"], 2)
+        change, = candidate["changes"]
+        self.assertEqual(change["name"], "feature.active")
+        if hasattr(sys, "monitoring"):
+            self.assertEqual(report["verdict"], "observed")
+            self.assertEqual(change["write"]["site"], {"file": "feature.py", "line": 5})
+            self.assertEqual(change["read"]["site"], {"file": "feature.py", "line": 7})
+        else:
+            self.assertEqual(report["verdict"], "unconfirmed")
+            self.assertIsNone(change["read"])
+
     def test_global_use_and_budget_do_not_change_pytest_status(self):
         self.write("""
             FLAG = False

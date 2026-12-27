@@ -10,20 +10,38 @@ from pathlib import Path
 from .model import command
 from .order import reduce_order
 
+_PASSED = {"setup": "passed", "call": "passed", "teardown": "passed"}
+_FAILED = {
+    "setup": {"setup": "failed", "teardown": "passed"},
+    "call": dict(_PASSED, call="failed"),
+    "teardown": dict(_PASSED, teardown="failed"),
+}
+
 
 def _classify(data, failure):
+    status = data.get("exit")
+    results = data.get("results")
+    if type(status) is not int or status not in (0, 1) or not isinstance(results, list) or not results:
+        return "inconclusive"
     outcomes = []
-    for result in data["results"]:
-        phases = result["phases"]
-        if result.get("ambiguous") or "skipped" in phases.values():
+    for result in results:
+        if not isinstance(result, dict) or result.get("ambiguous"):
             return "inconclusive"
-        if phases == {"setup": "passed", "call": "passed", "teardown": "passed"}:
+        phases = result.get("phases")
+        failures = result.get("failures")
+        if not isinstance(phases, dict) or not isinstance(failures, list) or "skipped" in phases.values():
+            return "inconclusive"
+        if phases == _PASSED and not failures:
             outcomes.append("passed")
-        elif result["failures"] == [failure] and failure["site"] and failure["exception"]:
+        elif failures == [failure] and failure["site"] and failure["exception"]:
+            if phases != _FAILED.get(failure["phase"]):
+                return "inconclusive"
             outcomes.append("same failure")
-        else:
+        elif failures and "failed" in phases.values():
             outcomes.append("different failure")
-    if (data["exit"] == 0) != all(o == "passed" for o in outcomes):
+        else:
+            return "inconclusive"
+    if (status == 0) != all(o == "passed" for o in outcomes):
         return "inconclusive"
     return " → ".join(outcomes)
 
@@ -64,11 +82,11 @@ class Verifier:
                 if process.returncode or not output.exists() or output.stat().st_size > 65536:
                     return "inconclusive"
                 data = json.loads(output.read_text(encoding="utf-8"))
-                if len(data["results"]) == len(tests):
+                if isinstance(data, dict) and len(data["results"]) == len(tests):
                     return _classify(data, failure)
         except subprocess.TimeoutExpired:
             return "timed out"
-        except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+        except (OSError, KeyError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
             pass
         return "inconclusive"
 

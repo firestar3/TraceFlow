@@ -16,6 +16,8 @@ _MAX_BINDINGS = 4096
 _MAX_CHANGES = 256
 _MAX_MEMBERS = 64
 _MISSING = object()
+_PROCESS = object()
+_ENVIRONMENT = object()
 _CLASS_DICT = type.__dict__["__dict__"].__get__
 _CACHE = type(functools.lru_cache()(lambda: None))
 _IGNORED = frozenset((
@@ -64,13 +66,13 @@ class Environment:
             raw = env.copy()
         raw.pop("PYTEST_CURRENT_TEST", None)
         raw.pop(b"PYTEST_CURRENT_TEST", None)
-        signature = (tuple(raw), tuple(map(hash, raw.values())))
+        signature = (tuple(raw), hash(tuple(raw.values())))
         if signature != self.previous:
             keys = map(os.fsdecode, signature[0])
-            self.stamps = {("env", k): v for k, v in zip(keys, signature[1])
+            self.stamps = {("env", k): hash(v) for k, v in zip(keys, raw.values())
                            if not self.names or k in self.names}
             self.previous = signature
-        return self.stamps.copy()
+        return self.stamps
 
 
 def _active_patches(state):
@@ -92,13 +94,17 @@ def _active_patches(state):
         if type(target) is types.ModuleType:
             prefix = vars(target).get("__name__")
         elif type(target) is type:
-            prefix = target.__module__ + "." + target.__name__
+            owner = _CLASS_DICT(target).get("__module__")
+            if type(owner) is not str:
+                continue
+            prefix = owner + "." + target.__name__
         else:
             continue
         if type(prefix) is str and type(attr) is str:
             name = prefix + "." + attr
-            if ("global", name) not in state and ("class", name) not in state:
-                state["mock", name] = id(entry)
+            tracked = state.get(prefix, ())
+            if ("global", name) not in tracked and ("class", name) not in tracked:
+                state[_PROCESS]["mock", name] = id(entry)
 
 
 class Bindings:
@@ -108,35 +114,64 @@ class Bindings:
         self.identities = None
         self.stamps = {}
         self.mutable = {}
+        self.classes = ()
+        self.functions = ()
 
     def sample(self, kind, prefix, space, remaining, limits):
         if len(space) > _MAX_BINDINGS:
             space = dict(islice(space.items(), _MAX_BINDINGS))
             limits.add("binding limit")
-        identities = (list(map(id, space)), list(map(id, space.values())), remaining)
+        identities = (list(map(id, space)), list(map(id, space.values())), min(remaining, len(space)))
+        stamps = self.stamps
         if identities != self.identities:
             self.identities = identities
-            self.stamps.clear()
+            stamps = {}
             self.mutable.clear()
+            classes, functions = [], []
             for key, value in space.items():
                 if type(key) is not str or key in _IGNORED or not key.isidentifier():
                     continue
-                if len(self.stamps) >= remaining:
+                if len(stamps) >= remaining:
                     limits.add("binding limit")
                     break
                 resource = (kind, prefix + "." + key)
                 cls = type(value)
                 if cls is dict or cls is list or cls is set or cls is _CACHE:
                     self.mutable[key] = resource
-                    self.stamps[resource] = None
+                    stamps[resource] = None
                 else:
-                    self.stamps[resource] = _stamp(value)
+                    stamps[resource] = _stamp(value)
+                if cls is types.FunctionType or cls is classmethod or cls is staticmethod:
+                    functions.append(id(value))
+                elif kind == "global" and issubclass(cls, type):
+                    owner = _CLASS_DICT(value).get("__module__")
+                    if type(owner) is str and owner == prefix:
+                        classes.append((key, id(value)))
+            self.classes = tuple(classes)
+            self.functions = tuple(functions)
         for key, resource in self.mutable.items():
             value = space[key]
             if type(value) is not _CACHE and len(value) > _MAX_MEMBERS:
                 limits.add("shallow container sample")
-            self.stamps[resource] = _stamp(value)
-        return self.stamps
+            stamp = _stamp(value)
+            if stamps is self.stamps:
+                if stamps[resource] == stamp:
+                    continue
+                stamps = stamps.copy()
+            stamps[resource] = stamp
+        self.stamps = stamps
+        return stamps
+
+
+def _differences(previous, current):
+    for prefix in previous.keys() | current.keys():
+        old, new = previous.get(prefix, {}), current.get(prefix, {})
+        if old == new:
+            continue
+        for key in old.keys() | new.keys():
+            before, after = old.get(key, _MISSING), new.get(key, _MISSING)
+            if before != after:
+                yield prefix, key, before, after
 
 
 @dataclass
@@ -159,22 +194,21 @@ class State:
         self.namespaces = {}
         self.bindings = {}
         self.module_classes = {}
-        self.module_count = -1
+        self.revision = 0
         self.discover()
         self.initial = self.last = self.snapshot()
 
     def discover(self):
-        if len(sys.modules) == self.module_count:
-            return
-        self.module_count = len(sys.modules)
-        for name, module in sys.modules.copy().items():
-            if type(module) is not types.ModuleType or type(name) is not str or name in self.module_classes:
+        self.module_names = tuple(name for name in sys.modules.copy() if type(name) is str)
+        for name in self.module_names:
+            if name in self.module_classes:
                 continue
             if self.prefixes:
                 if not any(name == p or name.startswith(p + ".") for p in self.prefixes):
                     continue
             elif name == "traceflow" or name.startswith("traceflow."):
                 continue
+            module = sys.modules.get(name)
             if self._eligible(module) and not self._register(name, module):
                 break
 
@@ -187,31 +221,35 @@ class State:
     def _register(self, name, module):
         if not self._add(name, module):
             return False
-        classes = self.module_classes[name] = []
-        for key, value in list(islice(vars(module).items(), _MAX_BINDINGS)):
-            if type(key) is not str or not key.isidentifier() or not issubclass(type(value), type):
-                continue
-            owner = _CLASS_DICT(value).get("__module__")
-            if type(owner) is str and owner == name:
-                prefix = name + "." + key
-                if prefix in self.module_classes:
-                    continue
-                if not self._add(prefix, value):
-                    return False
-                classes.append(prefix)
+        self.module_classes[name] = []
         return True
 
+    def _clear_classes(self, name):
+        classes = self.module_classes[name]
+        for prefix in classes:
+            if prefix not in self.module_classes:
+                del self.namespaces[prefix], self.bindings[prefix]
+        classes.clear()
+        self.revision += 1
+
+    def _update_classes(self, name, space, classes):
+        self._clear_classes(name)
+        for key, _ in classes:
+            prefix = name + "." + key
+            if prefix in self.module_classes:
+                continue
+            if not self._add(prefix, space[key]):
+                break
+            self.module_classes[name].append(prefix)
+
     def _refresh_modules(self):
-        for name, classes in self.module_classes.items():
+        for name in self.module_classes:
             module = sys.modules.get(name)
             ref = self.namespaces[name]
             if ref is not None and module is not None and ref() is module:
                 continue
             if ref is not None:
-                for prefix in classes:
-                    if prefix not in self.module_classes:
-                        del self.namespaces[prefix], self.bindings[prefix]
-                classes.clear()
+                self._clear_classes(name)
                 self.namespaces[name] = None
                 del self.bindings[name]
             if self._eligible(module):
@@ -223,33 +261,46 @@ class State:
             return False
         self.namespaces[name] = weakref.ref(obj)
         self.bindings[name] = Bindings()
+        self.revision += 1
         return True
 
     def spaces(self):
-        for name, ref in self.namespaces.items():
-            obj = ref() if ref is not None else None
-            if obj is not None:
-                if type(obj) is types.ModuleType:
-                    yield "global", name, vars(obj)
-                else:
-                    yield "class", name, _CLASS_DICT(obj)
+        for name, classes in self.module_classes.items():
+            ref = self.namespaces[name]
+            module = ref() if ref is not None else None
+            if module is None:
+                continue
+            yield "global", name, vars(module)
+            for prefix in classes:
+                if prefix not in self.module_classes:
+                    cls = self.namespaces[prefix]()
+                    if cls is not None:
+                        yield "class", prefix, _CLASS_DICT(cls)
 
     def snapshot(self):
-        state = self.environment.snapshot()
-        state["process", "tracemalloc"] = tracemalloc.is_tracing()
-        state["process", "sys.path"] = _stamp(sys.path)
-        state["process", "sys.platform"] = _stamp(sys.platform)
+        process = {
+            ("process", "tracemalloc"): tracemalloc.is_tracing(),
+            ("process", "sys.path"): _stamp(sys.path),
+            ("process", "sys.platform"): _stamp(sys.platform),
+        }
         try:
-            state["process", "cwd"] = hash(os.getcwd())
+            process["process", "cwd"] = hash(os.getcwd())
         except OSError:
-            state["process", "cwd"] = None
+            process["process", "cwd"] = None
+        state = {_PROCESS: process, _ENVIRONMENT: self.environment.snapshot()}
         remaining = _MAX_BINDINGS
         for kind, prefix, space in self.spaces():
             if remaining == 0:
                 self.limits.add("binding limit")
                 break
-            stamps = self.bindings[prefix].sample(kind, prefix, space, remaining, self.limits)
-            state.update(stamps)
+            bindings = self.bindings[prefix]
+            classes, functions = bindings.classes, bindings.functions
+            stamps = bindings.sample(kind, prefix, space, remaining, self.limits)
+            if classes != bindings.classes:
+                self._update_classes(prefix, space, bindings.classes)
+            if functions != bindings.functions:
+                self.revision += 1
+            state[prefix] = stamps
             remaining -= len(stamps)
         _active_patches(state)
         return state
@@ -260,35 +311,34 @@ class State:
                 return "cache"
             if stamp[0] == "object":
                 module = sys.modules.get("unittest.mock")
-                if module:
+                mock_type = vars(module).get("NonCallableMock") if type(module) is types.ModuleType else None
+                if type(mock_type) is type:
                     prefix, attr = key[1].rsplit(".", 1)
                     owner = self.namespaces[prefix]()
                     if owner is not None:
                         space = vars(owner) if type(owner) is types.ModuleType else _CLASS_DICT(owner)
-                        if issubclass(type(space.get(attr)), module.NonCallableMock):
+                        if issubclass(type(space.get(attr)), mock_type):
                             return "mock"
         return key[0]
 
     def advance(self, test, writes):
         self._refresh_modules()
         new = ()
-        if len(sys.modules) != self.module_count:
-            previous_names = set(self.namespaces)
+        if tuple(sys.modules) != self.module_names:
+            previous_names = set(self.module_classes)
             self.discover()
-            new = self.namespaces.keys() - previous_names
+            new = self.module_classes.keys() - previous_names
         now = self.snapshot()
+        for name in new:
+            # A first import is the baseline, not evidence of a leak.
+            for prefix in (name, *self.module_classes[name]):
+                if prefix in now:
+                    self.initial[prefix] = self.last[prefix] = now[prefix]
         if now == self.last:
             return False
         recorded = False
-        for key in self.last.keys() | now.keys():
-            before, after = self.last.get(key, _MISSING), now.get(key, _MISSING)
-            if before == after:
-                continue
-            if key[0] in ("global", "class") and key[1].rsplit(".", 1)[0] in new:
-                # A first import is the baseline, not evidence of a leak.
-                self.initial[key] = after
-                continue
-            if self.initial.get(key, _MISSING) == after:
+        for prefix, key, before, after in _differences(self.last, now):
+            if self.initial.get(prefix, {}).get(key, _MISSING) == after:
                 self.changes.pop(key, None)
                 continue
             if len(self.changes) >= _MAX_CHANGES and key not in self.changes:

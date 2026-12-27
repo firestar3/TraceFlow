@@ -36,6 +36,58 @@ class StateTests(unittest.TestCase):
     def track(self):
         return State(self.sources, [self.name], ["TF_STATE_EXAMPLE"])
 
+    def test_same_size_import_starts_a_baseline_then_tracks_changes(self):
+        name = self.name + ".late"
+        late = types.ModuleType(name)
+        late.ready = False
+        unrelated = "_traceflow_discarded"
+        sys.modules[unrelated] = types.ModuleType(unrelated)
+        self.addCleanup(sys.modules.pop, unrelated, None)
+        state = self.track()
+        count = len(sys.modules)
+        del sys.modules[unrelated]
+        sys.modules[name] = late
+        self.addCleanup(sys.modules.pop, name)
+        self.assertEqual(len(sys.modules), count)
+        self.assertFalse(state.advance(test_ref(1), {}))
+        late.ready = True
+        self.assertTrue(state.advance(test_ref(2), {}))
+        self.assertEqual(state.changes["global", name + ".ready"].test.public["order"], 2)
+
+    def test_rebinding_a_class_retires_its_original_namespace(self):
+        original = self.module.Options
+        original.limit = 1
+        state = self.track()
+        self.module.Options = type("Options", (), {"__module__": self.name, "limit": 2})
+        self.assertTrue(state.advance(test_ref(1), {}))
+        key = ("class", self.name + ".Options.limit")
+        self.assertEqual(state.changes[key].action, "changed")
+        original.limit = 3
+        self.assertFalse(state.advance(test_ref(2), {}))
+        self.module.Options.limit = 4
+        self.assertTrue(state.advance(test_ref(3), {}))
+        self.assertEqual(state.changes[key].test.public["order"], 3)
+        original.limit = 1
+        self.module.Options = original
+        state.advance(test_ref(4), {})
+        self.assertEqual(state.changes, {})
+
+    def test_mutable_values_keep_separate_baselines_across_module_and_class(self):
+        self.module.data = []
+        self.module.Options.index = {}
+        state = self.track()
+        self.module.data.append(1)
+        self.module.Options.index["item"] = 1
+        state.advance(test_ref(1), {})
+        self.module.data.append(2)
+        state.advance(test_ref(2), {})
+        self.assertEqual(state.changes["global", self.name + ".data"].test.public["order"], 2)
+        self.assertEqual(state.changes["class", self.name + ".Options.index"].test.public["order"], 1)
+        self.module.data.clear()
+        self.module.Options.index.clear()
+        state.advance(test_ref(3), {})
+        self.assertEqual(state.changes, {})
+
     def test_module_swap_tracks_new_bindings_and_retires_old_classes(self):
         self.module.flag = 1
         self.module.Options.limit = 10
@@ -164,6 +216,18 @@ class StateTests(unittest.TestCase):
             os.environ[name] = "before"
             state.advance(test_ref(3), {})
             self.assertEqual(state.changes, {})
+
+    def test_mock_detection_does_not_call_a_replacement_modules_getattr(self):
+        def unexpected_lookup(name):
+            raise AssertionError(name)
+
+        replacement = types.ModuleType("unittest.mock")
+        replacement.__getattr__ = unexpected_lookup
+        state = self.track()
+        with mock.patch.dict(sys.modules, {"unittest.mock": replacement}):
+            self.module.client = object()
+            self.assertTrue(state.advance(test_ref(1), {}))
+            self.assertEqual(state.changes["global", self.name + ".client"].kind, "global")
 
     def test_started_patch_outside_project_is_removed_on_stop(self):
         state = self.track()
