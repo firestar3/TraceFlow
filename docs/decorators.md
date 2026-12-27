@@ -41,6 +41,28 @@ add(a=1, b=2)
 └── return 3
 ```
 
+You can also wrap a `functools.partial`. TraceFlow shows the original
+function name and the arguments that the caller can still supply.
+
+```python
+from functools import partial
+from traceflow import watch
+
+def price(unit_cost, quantity):
+    return unit_cost * quantity
+
+order = watch(partial(price, 7), track_time=False)
+order(3)
+```
+
+```
+price(quantity=3)
+└── return 21
+```
+
+For a callable object without a `__name__`, TraceFlow displays the class
+name. If its `__call__` method is async, the trace includes the awaited result.
+
 ---
 
 ## 2. Argument & Return Truncation

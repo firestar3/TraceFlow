@@ -6,7 +6,7 @@ import sys as _sys
 import threading as _threading
 from contextlib import suppress
 
-from ._output import Output
+from ._output import Output, class_name
 from ._scope import ScopedValue
 from ._trace import Trace, TraceOptions, continuation
 from ._trace import depth as _depth
@@ -64,6 +64,28 @@ def disable():
 def is_enabled():
     """Return whether tracing is currently enabled."""
     return _enabled
+
+
+def _signature(func):
+    with suppress(Exception):
+        return inspect.signature(func)
+    return None
+
+
+def _call_target(func):
+    target = func
+    while type(target) is functools.partial:
+        target = target.func
+    fallback = None
+    if not hasattr(func, "__name__"):
+        fallback = getattr(target, "__name__", class_name(type(target)))
+    if not hasattr(target, "__code__"):
+        method = inspect.getattr_static(type(target), "__call__", None)
+        if type(method) is staticmethod or type(method) is classmethod:
+            method = method.__func__
+        if inspect.isfunction(method):
+            target = method
+    return target, fallback
 
 
 def _keyword_binder(signature):
@@ -140,6 +162,9 @@ def watch(
     """
     Decorator that traces function calls, producing an indented call tree.
 
+    A functools.partial uses the original function's name and shows the
+    remaining arguments. Callable instances without a name use their class name.
+
     Args:
         track_time (bool): Append execution time to each return line. Default True.
         truncate_len (int): Max characters for argument/return repr. 0 or None to disable.
@@ -195,9 +220,11 @@ def watch(
         )
 
     mask_set = set(mask_args or ())
-    signature = None
-    with suppress(Exception):
-        signature = inspect.signature(func)
+    target, fallback = _call_target(func)
+    signature = _signature(func)
+    frame_signature = signature
+    if track_vars and mask_set and target is not func:
+        frame_signature = _signature(target)
     bind_keywords = _keyword_binder(signature) if type(signature) is inspect.Signature else None
     keyword_name = None
     if mask_set and signature is not None:
@@ -257,7 +284,7 @@ def watch(
             return {k: "***" if mask_set else _get_repr(v) for k, v in raw.items()}
         return {k: _format_arg(k, v) for k, v in arguments.items()}
 
-    is_async = inspect.iscoroutinefunction(func)
+    is_async = inspect.iscoroutinefunction(func) or (target is not func and inspect.iscoroutinefunction(target))
     options = TraceOptions(
         output=Output(export_path, logger, log_level),
         track_time=track_time,
@@ -274,8 +301,8 @@ def watch(
         var_prefix = continuation(depth + 1)
         prev_locals = [None]
         hidden, keywords = mask_set, None
-        if mask_set and hasattr(func, "__code__"):
-            hidden, keywords = _frame_masks(func.__code__, signature, mask_set, inspect.ismethod(func))
+        if mask_set and hasattr(target, "__code__"):
+            hidden, keywords = _frame_masks(target.__code__, frame_signature, mask_set, inspect.ismethod(target))
 
         var_filter = None
         if isinstance(track_vars, list):
@@ -285,7 +312,7 @@ def watch(
             if event == 'line':
                 current = {}
                 for k, v in frame.f_locals.items():
-                    if k.startswith('_'):
+                    if type(k) is not str or k.startswith('_'):
                         continue
                     if var_filter is not None and k not in var_filter:
                         continue
@@ -303,8 +330,14 @@ def watch(
 
         return local_tracer
 
+    def _wrap(wrapper):
+        functools.update_wrapper(wrapper, func)
+        if fallback is not None:
+            wrapper.__name__ = wrapper.__qualname__ = fallback
+        return wrapper
+
     if is_async:
-        @functools.wraps(func)
+        @_wrap
         async def async_wrapper(*args, **kwargs):
             if not _enabled:
                 return await func(*args, **kwargs)
@@ -317,7 +350,7 @@ def watch(
                 finally:
                     _depth.reset(token)
 
-            with Trace(options, func.__name__, _get_masked_args(args, kwargs)) as call:
+            with Trace(options, fallback or func.__name__, _get_masked_args(args, kwargs)) as call:
                 coro = func(*args, **kwargs)
                 if track_vars and not export_json and _can_track_variables():
                     _enable_async_trace()
@@ -332,7 +365,7 @@ def watch(
                 return call.result
         return async_wrapper
 
-    @functools.wraps(func)
+    @_wrap
     def sync_wrapper(*args, **kwargs):
         if not _enabled:
             return func(*args, **kwargs)
@@ -345,10 +378,10 @@ def watch(
             finally:
                 _depth.reset(token)
 
-        with Trace(options, func.__name__, _get_masked_args(args, kwargs)) as call:
-            if track_vars and not export_json and _can_track_variables() and hasattr(func, "__code__"):
+        with Trace(options, fallback or func.__name__, _get_masked_args(args, kwargs)) as call:
+            if track_vars and not export_json and _can_track_variables() and hasattr(target, "__code__"):
                 old_trace = _sys.gettrace()
-                hook = _VariableTrace(func.__code__, _make_var_tracer(depth))
+                hook = _VariableTrace(target.__code__, _make_var_tracer(depth))
                 _sys.settrace(hook)
                 try:
                     call.result = func(*args, **kwargs)

@@ -1,11 +1,12 @@
 import asyncio
+import inspect
 import io
 import json
 import sys
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import dataclass
-from functools import wraps
+from functools import partial, wraps
 
 from traceflow import watch, watch_block, watch_class
 
@@ -15,6 +16,91 @@ def records(stream):
 
 
 class WatchTests(unittest.TestCase):
+    def test_partial_binds_the_remaining_arguments_and_tracks_the_original_frame(self):
+        def lookup(region, token, count=1):
+            total = count + 1
+            return region, token, total
+
+        query = watch(partial(lookup, "west"), mask_args=["token"], track_vars=True,
+                      track_time=False, track_return=False)
+        self.assertEqual(query.__name__, "lookup")
+        self.assertEqual(list(inspect.signature(query).parameters), ["token", "count"])
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(query("private", count=2), ("west", "private", 3))
+        text = output.getvalue()
+        self.assertTrue(text.startswith("lookup(token=***, count=2)"))
+        self.assertIn("total = 3", text)
+        self.assertNotIn("private", text)
+
+    def test_partial_masks_a_prebound_argument_in_a_renamed_wrapper(self):
+        def lookup(token, key):
+            return key, token
+
+        @wraps(lookup)
+        def wrapped(credential, key):
+            credential = credential.strip()
+            return lookup(credential, key)
+
+        query = watch(partial(wrapped, " private "), mask_args=["token"],
+                      track_vars=True, track_return=False)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(query("a"), ("a", "private"))
+        self.assertIn("key='a'", output.getvalue())
+        self.assertNotIn("private", output.getvalue())
+
+    def test_callable_instance_keeps_its_signature_and_original_exception(self):
+        error = LookupError("missing")
+
+        class Lookup:
+            def __call__(self, key, *, token):
+                if key is None:
+                    raise error
+                return key
+
+        lookup = watch(Lookup(), export_json=True, mask_args=["token"])
+        self.assertEqual(lookup.__name__, "Lookup")
+        self.assertEqual(list(inspect.signature(lookup).parameters), ["key", "token"])
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(lookup("a", token="private"), "a")
+            with self.assertRaises(LookupError) as caught:
+                lookup(None, token="private")
+        self.assertIs(caught.exception, error)
+        first, second = records(output)
+        self.assertEqual(first["name"], "Lookup")
+        self.assertEqual(first["args"], {"key": "'a'", "token": "***"})
+        self.assertEqual(second["exception"], "LookupError")
+        self.assertNotIn("private", output.getvalue())
+
+    def test_async_callable_and_partial_finish_the_trace_after_await(self):
+        class Lookup:
+            async def __call__(self, key, *, token):
+                await asyncio.sleep(0)
+                result = key.upper()
+                return result
+
+        for target, kwargs in ((Lookup(), {"token": "private"}), (partial(Lookup(), token="private"), {})):
+            lookup = watch(target, mask_args=["token"], track_vars=True)
+            self.assertTrue(inspect.iscoroutinefunction(lookup))
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(asyncio.run(lookup("a", **kwargs)), "A")
+            self.assertIn("result = 'A'", output.getvalue())
+            self.assertIn("return 'A'", output.getvalue())
+            self.assertNotIn("private", output.getvalue())
+
+    def test_variable_tracking_ignores_non_string_local_keys(self):
+        @watch(track_vars=True)
+        def calculate(value):
+            locals()[42] = "not a variable"
+            result = value + 1
+            return result
+
+        previous = sys.gettrace()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(calculate(1), 2)
+        self.assertIs(sys.gettrace(), previous)
+        self.assertIn("result = 2", output.getvalue())
+        self.assertNotIn("not a variable", output.getvalue())
+
     def test_decorator_and_block_keep_distinct_text_and_json_formats(self):
         for as_json in (False, True):
             options = {"track_time": False, "export_json": as_json}

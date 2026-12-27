@@ -38,6 +38,8 @@ to search earlier tests. Only enable verification where tests are safe to repeat
   assigned to `**kwargs` during variable tracing. Exceptions retain their
   original type even when a custom formatter fails.
 - Trace output falls back to ASCII on streams that cannot encode the call tree.
+- `watch` accepts partials and callable instances without a `__name__`, including
+  async callables. Variable tracking ignores non-string keys in `locals()`.
 - Source builds use Flit Core to declare the MIT license in package metadata
   while retaining Python 3.7 support. Runtime dependencies are unchanged.
 
