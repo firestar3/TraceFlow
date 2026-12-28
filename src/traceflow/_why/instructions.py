@@ -43,17 +43,34 @@ def _receiver(previous, argument):
     return None
 
 
-def operations(code, argument):
+def _previous_global(previous, op):
+    """A LINE listener returning DISABLE can mask the first load on a line.
+
+    Its next instruction proves the load ran only on an unbroken path.
+    Requiring the same source line also keeps the recorded location exact.
+    """
+    if previous is None or previous.opname != "LOAD_GLOBAL" or op.is_jump_target:
+        return None
+    line = previous.positions.lineno
+    if line is not None and line == op.positions.lineno:
+        return previous.argval
+    return None
+
+
+def operations(code, argument, line_events=False):
     """Map instruction offsets to reads and writes with a known receiver."""
     events = {}
     previous = None
     for op in dis.get_instructions(code):
+        prior = _previous_global(previous, op) if line_events else None
         if op.opname in ("LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL"):
-            events[op.offset] = op.opname == "LOAD_GLOBAL", op.argval, None
+            events[op.offset] = op.opname == "LOAD_GLOBAL", op.argval, None, prior
         elif op.opname in ("LOAD_ATTR", "STORE_ATTR", "DELETE_ATTR") and previous is not None:
             # At a jump target the receiver could have come from a different branch.
             receiver = None if op.is_jump_target else _receiver(previous, argument)
             if receiver:
-                events[op.offset] = op.opname == "LOAD_ATTR", op.argval, receiver
+                events[op.offset] = op.opname == "LOAD_ATTR", op.argval, receiver, prior
+        if prior is not None and op.offset not in events:
+            events[op.offset] = True, prior, None, None
         previous = op
     return events

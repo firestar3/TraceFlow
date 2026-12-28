@@ -171,6 +171,10 @@ Module filters do not turn off process state tracking.
   `instruction events busy` and skips instruction tracking for that function.
   State comparisons still run. Why retries on later tests when the function
   needs tracking.
+  On CPython 3.12 through 3.14, a coverage tool can hide the first global
+  read on a line when it stops counting that line. Why can recover the read
+  when the next instruction on the same line proves it ran. It skips this
+  check at branch joins, where another path could have bypassed the read.
 - **Repeated reads** keep the first observed location for each changed
   setting in a test. For example, a pricing helper might read its regular
   rate thousands of times before it reads a changed discount. Why can skip

@@ -42,6 +42,7 @@ class Monitor:
         self.targets = {}
         self.callbacks = {}
         self.operations = {}
+        self.line_readers = set()
         self.receivers = {}
         self.class_names = {}
         self.unread = {}
@@ -100,6 +101,7 @@ class Monitor:
         self.targets.clear()
         self.codes.clear()
         self.operations.clear()
+        self.line_readers.clear()
         self.receivers.clear()
         self.class_names.clear()
         self.pending_readers.clear()
@@ -181,9 +183,14 @@ class Monitor:
         code = self.codes[key]
         mask = self.api.events.INSTRUCTION
         for tool in peers:
-            if (self.api.get_events(tool) | self.api.get_local_events(tool, code)) & mask:
+            other = self.api.get_events(tool) | self.api.get_local_events(tool, code)
+            if other & mask:
                 self.state.limits.add("instruction events busy")
                 return False
+            if (sys.version_info < (3, 15) and key not in self.line_readers
+                    and other & (self.api.events.LINE | self.api.events.PY_START)):
+                self.line_readers.add(key)
+                self.operations.pop(key, None)
         self._target(code, self.targets.get(key, 0) | mask)
         return key in self.targets
 
@@ -349,12 +356,12 @@ class Monitor:
         key = id(code)
         events = self.operations.get(key)
         if events is None:
-            events = operations(code, self.receivers.get(key))
+            events = operations(code, self.receivers.get(key), key in self.line_readers)
             self.operations[key] = events
         event = events.get(offset)
         if not event:
             return self.api.DISABLE
-        read, name, receiver = event
+        read, name, receiver, prior = event
         if read and key in self.watching:
             if self.unread and offset > self.last_offsets.get(key, -1):
                 self.last_offsets[key] = offset
@@ -362,21 +369,24 @@ class Monitor:
                 self._unwatch(key)
                 self.rearm.add(key)
                 return
-            elif not self._name_pending(name):
+            elif not self._name_pending(name) and (prior is None or not self._name_pending(prior)):
                 self.rearm.add(key)
                 return self.api.DISABLE
         elif read and not self.unread:
             # A writer can still change the next test, even after every read is known.
             return
+        if receiver is None or prior is not None:
+            module = frame.f_globals.get("__name__")
+            owner = sys.modules.get(module) if type(module) is str else None
+            if type(owner) is ModuleType and vars(owner) is frame.f_globals:
+                if prior is not None:
+                    self._record(frame, ("global", module + "." + prior), True)
+                if receiver is None:
+                    self._record(frame, ("global", module + "." + name), read)
         if receiver is not None:
             resource = self._class_resource(frame, receiver, name, read)
             if resource is not None:
                 self._record(frame, resource, read)
-            return
-        module = frame.f_globals.get("__name__")
-        owner = sys.modules.get(module) if type(module) is str else None
-        if type(owner) is ModuleType and vars(owner) is frame.f_globals:
-            self._record(frame, ("global", module + "." + name), read)
 
     def close(self):
         self.active = False

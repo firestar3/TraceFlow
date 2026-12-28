@@ -16,6 +16,18 @@ from traceflow._why.state import State
 from traceflow._why.verify import Verifier, _classify
 
 FAILURE = {"site": {"file": "sample.py", "line": 14}, "phase": "call", "exception": "ValueError"}
+RATE = 1
+SURCHARGE = 2
+
+
+def price(express):
+    if express:
+        return SURCHARGE + RATE
+    return RATE
+
+
+def choose_rate(regular):
+    return (RATE if regular else SURCHARGE) + 1
 
 
 class Settings:
@@ -472,6 +484,54 @@ class MonitoringTests(unittest.TestCase):
             self.assertEqual(rebound(), 2)
             expected = {("global", m.__name__ + ".FAILURE") for m in (first, second)}
             self.assertEqual(set(self.monitor.reads), expected)
+
+    def track_prices_with_coverage(self, func):
+        api = sys.monitoring
+        if any(api.get_tool(i) is not None for i in (3, 4)):
+            self.skipTest("requires two free monitoring slots")
+        lines = []
+
+        def cover(code, line):
+            lines.append(line)
+            return api.DISABLE
+
+        api.use_tool_id(3, "line coverage")
+        self.addCleanup(api.free_tool_id, 3)
+        api.register_callback(3, api.events.LINE, cover)
+        self.addCleanup(api.register_callback, 3, api.events.LINE, None)
+        api.set_local_events(3, func.__code__, api.events.LINE)
+        self.addCleanup(api.set_local_events, 3, func.__code__, 0)
+        self.monitor.install()
+        prices = patch.multiple(sys.modules[__name__], RATE=10, SURCHARGE=20)
+        prices.start()
+        self.addCleanup(prices.stop)
+        self.state.advance(RecordedTest("prices", {}), {})
+        self.monitor.begin()
+        return lines
+
+    def test_line_coverage_keeps_the_first_read_on_a_late_branch(self):
+        lines = self.track_prices_with_coverage(price)
+        rate = ("global", __name__ + ".RATE")
+        surcharge = ("global", __name__ + ".SURCHARGE")
+        first = price.__code__.co_firstlineno
+        for _ in range(2):
+            for _ in range(10):
+                self.assertEqual(price(False), 10)
+            self.assertEqual(set(self.monitor.reads), {rate})
+            self.assertEqual(price(True), 30)
+            self.assertEqual(self.monitor.reads[rate]["site"]["line"], first + 3)
+            self.assertEqual(self.monitor.reads[surcharge]["site"]["line"], first + 2)
+            self.monitor.active = False
+            self.monitor.begin()
+        self.assertEqual(lines, [first + 1, first + 3, first + 2])
+        self.assertFalse(self.state.limits)
+
+    def test_line_coverage_does_not_credit_a_skipped_branch_at_a_join(self):
+        self.track_prices_with_coverage(choose_rate)
+        self.assertEqual(choose_rate(True), 11)
+        self.assertEqual(set(self.monitor.reads), {("global", __name__ + ".RATE")})
+        self.assertEqual(choose_rate(False), 21)
+        self.assertIn(("global", __name__ + ".SURCHARGE"), self.monitor.reads)
 
     def test_other_instruction_listener_keeps_its_events_and_why_can_retry(self):
         api = sys.monitoring

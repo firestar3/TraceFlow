@@ -52,6 +52,8 @@ to search earlier tests. Only enable verification where tests are safe to repeat
   changed settings. It can skip repeated reads on one branch while waiting
   for a setting on another. If another tool already watches instructions
   in a function, Why leaves those events to that tool and reports the limit.
+- Why recovers global reads that line coverage can hide on CPython 3.12
+  through 3.14 when the next instruction confirms the read.
 - `watch` accepts partials and callable instances without a `__name__`, including
   async callables. Variable tracking ignores non-string keys in `locals()`.
 - Source builds use Flit Core to declare the MIT license in package metadata
