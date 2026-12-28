@@ -170,7 +170,9 @@ Module filters do not turn off process state tracking.
   If another tool already watches instructions in a function, Why reports
   `instruction events busy` and skips instruction tracking for that function.
   State comparisons still run. Why retries on later tests when the function
-  needs tracking.
+  needs tracking. A tool that starts watching instructions after Why has
+  begun monitoring a function can interrupt source tracking without a warning.
+  Run the two tools separately if you need the exact read and write locations.
   On CPython 3.12 through 3.14, a coverage tool can hide the first global
   read on a line when it stops counting that line. Why can recover the read
   when the next instruction on the same line proves it ran. It skips this
@@ -180,7 +182,8 @@ Module filters do not turn off process state tracking.
   rate thousands of times before it reads a changed discount. Why can skip
   repeated reads of the rate while still watching for the discount. Each
   test starts with fresh read locations, even when the same settings remain
-  changed.
+  changed. If two modules both define a setting called `rate`, reading one
+  still leaves the other available as evidence.
 - **Class attributes** can have source locations for direct access through a
   global class name such as `Settings.flag`, or through the first argument of
   a class method or `__new__`. If a subclass inherits the setting, Why looks

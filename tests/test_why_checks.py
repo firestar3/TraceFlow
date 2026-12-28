@@ -380,6 +380,71 @@ class MonitoringTests(unittest.TestCase):
             self.assertEqual(set(self.monitor.reads), {flag, regular, backup})
             self.monitor.active = False
 
+    def test_partial_readers_do_not_rescan_all_changes_after_each_read(self):
+        class Changes(dict):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        flag, regular, backup = self.change_flags("regular", "backup")
+        changes = Changes(self.state.changes)
+        self.state.changes = changes
+        self.monitor.begin()
+        for _ in range(10):
+            self.assertTrue(choose_flag(False))
+        self.assertEqual(set(self.monitor.reads), {flag})
+        scans = changes.scans
+        for _ in range(10):
+            self.assertEqual(read_pair(False), (True, True))
+        self.assertEqual(changes.scans, scans)
+        self.assertEqual(set(self.monitor.reads), {flag, regular})
+        self.assertTrue(choose_flag(True))
+        self.assertEqual(set(self.monitor.reads), {flag, regular, backup})
+
+    def test_new_change_rearms_the_same_partially_disabled_reader(self):
+        flag, backup = self.change_flags("backup")
+        self.addCleanup(setattr, Settings, "regular", Settings.regular)
+        self.monitor.begin()
+        for _ in range(10):
+            self.assertTrue(choose_flag(False))
+        self.assertEqual(set(self.monitor.reads), {flag})
+        Settings.regular = True
+        self.monitor.active = False
+        self.state.advance(RecordedTest("new setting", {}), self.monitor.writes)
+        self.monitor.begin()
+        self.assertTrue(choose_flag(False))
+        self.assertTrue(choose_flag(True))
+        self.assertEqual(set(self.monitor.reads), {flag, backup})
+
+    def test_shared_price_reader_keeps_each_modules_pending_rate(self):
+        modules = [types.ModuleType(__name__ + suffix) for suffix in (".east", ".west")]
+        with patch.dict(sys.modules, {m.__name__: m for m in modules}):
+            for module in modules:
+                module.RATE = module.SURCHARGE = 0
+                module.price = types.FunctionType(price.__code__, vars(module))
+            self.state.advance(RecordedTest("import", {}), {})
+            self.monitor.install()
+            if self.monitor.tool is None:
+                self.skipTest("monitoring is unavailable")
+            for module in modules:
+                module.RATE = 10
+                module.SURCHARGE = 20
+            self.state.advance(RecordedTest("prices", {}), {})
+            for first, second in (modules, modules[::-1]):
+                self.monitor.begin()
+                for _ in range(10):
+                    self.assertEqual(first.price(False), 10)
+                self.assertEqual(set(self.monitor.reads), {("global", first.__name__ + ".RATE")})
+                self.assertEqual(second.price(False), 10)
+                self.assertEqual(first.price(True), 30)
+                self.assertEqual(second.price(True), 30)
+                expected = {("global", m.__name__ + "." + name)
+                            for m in modules for name in ("RATE", "SURCHARGE")}
+                self.assertEqual(set(self.monitor.reads), expected)
+                self.monitor.active = False
+
     def test_swapping_changed_settings_reselects_readers(self):
         flag, = self.change_flags()
         backup = ("class", __name__ + ".Settings.backup")

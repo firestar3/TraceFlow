@@ -191,7 +191,12 @@ class Monitor:
                     and other & (self.api.events.LINE | self.api.events.PY_START)):
                 self.line_readers.add(key)
                 self.operations.pop(key, None)
-        self._target(code, self.targets.get(key, 0) | mask)
+        current = self.targets.get(key, 0)
+        if current & mask:
+            self.api.set_local_events(self.tool, code, current & ~mask)
+            self.api.set_local_events(self.tool, code, current)
+            return True
+        self._target(code, current | mask)
         return key in self.targets
 
     def _unwatch(self, key):
@@ -229,12 +234,11 @@ class Monitor:
         self.active = True
 
     def _watch_readers(self, changed):
-        for key in self.rearm & self.watching:
-            self._unwatch(key)
         if self.planned_changes == changed.keys():
             to_enable = self.rearm
         else:
             to_enable = self._select_readers(changed)
+            to_enable.update(self.rearm & self.watching)
         self.unread = self.planned_readers.copy()
         if to_enable:
             peers = self._other_tools()
@@ -242,6 +246,8 @@ class Monitor:
                 if self._instructions(key, peers):
                     self.watching.add(key)
                 else:
+                    if key in self.watching:
+                        self._unwatch(key)
                     self.planned_changes = None
         self.rearm.clear()
 
@@ -275,7 +281,6 @@ class Monitor:
                 target = self.reads if read else self.writes
                 target[key] = info
                 self.unread.pop(key, None)
-                self.pending_names = None
                 return
             frame = frame.f_back
 
@@ -344,12 +349,15 @@ class Monitor:
 
     def _name_pending(self, name):
         if self.pending_names is None:
-            self.pending_names = {
-                binding[1].rpartition(".")[2] for binding in self.state.changes
-                if binding[0] in ("global", "class")
-                and binding not in self.reads and binding not in self.writes
-            }
-        return name in self.pending_names
+            pending = defaultdict(list)
+            for binding in self.state.changes:
+                if binding[0] in ("global", "class"):
+                    pending[binding[1].rpartition(".")[2]].append(binding)
+            self.pending_names = pending
+        bindings = self.pending_names.get(name)
+        while bindings and (bindings[-1] in self.reads or bindings[-1] in self.writes):
+            bindings.pop()
+        return bool(bindings)
 
     @_event
     def _instruction(self, frame, code, offset, unused):
