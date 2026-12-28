@@ -322,6 +322,9 @@ class State:
         return key[0]
 
     def advance(self, test, writes):
+        written_classes = {
+            key: self.namespaces.get(key[1].rpartition(".")[0]) for key in writes if key[0] == "class"
+        }
         self._refresh_modules()
         new = ()
         if tuple(sys.modules) != self.module_names:
@@ -345,7 +348,10 @@ class State:
                 self.limits.add("change history limit")
                 continue
             action = "added" if before is _MISSING else "removed" if after is _MISSING else "changed"
-            self.changes[key] = Change(test, key, self._kind(key, after), action, writes.get(key, {}))
+            site = writes.get(key, {})
+            if key in written_classes and written_classes[key] is not self.namespaces.get(prefix):
+                site = {}
+            self.changes[key] = Change(test, key, self._kind(key, after), action, site)
             recorded = True
         self.last = now
         return recorded

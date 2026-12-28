@@ -1,12 +1,14 @@
-"""Local code events for environment access, direct global loads and tracemalloc."""
+"""Observe environment, module, class and tracemalloc changes with local events."""
 
-import dis
 import os
 import sys
 import threading
 import tracemalloc
+from collections import defaultdict
 from functools import wraps
 from types import FunctionType, ModuleType
+
+from .instructions import access_flags, operations
 
 _MEMORY = ("process", "tracemalloc")
 _MAX_EVENTS = 256
@@ -20,7 +22,8 @@ def _event(callback):
             return
         # A callback exception would otherwise escape inside the user's code.
         try:
-            return callback(self, sys._getframe(1), code, offset, *args)
+            if threading.get_ident() == self.thread:
+                return callback(self, sys._getframe(1), code, offset, *args)
         except Exception:  # noqa: BLE001
             self.state.limits.add("monitoring event skipped")
 
@@ -38,8 +41,12 @@ class Monitor:
         self.codes = {}
         self.targets = {}
         self.callbacks = {}
-        self.globals = {}
-        self.loads = {}
+        self.operations = {}
+        self.receivers = {}
+        self.class_names = {}
+        self.unread = set()
+        self.loads = defaultdict(set)
+        self.pending_readers = defaultdict(set)
         self.stores = set()
         self.watching = set()
         self.reads = {}
@@ -59,7 +66,7 @@ class Monitor:
             events = self.api.events
             self.callbacks = {
                 events.PY_START: self._env, events.PY_RETURN: self._env,
-                events.C_RETURN: self._memory, events.INSTRUCTION: self._global,
+                events.C_RETURN: self._memory, events.INSTRUCTION: self._instruction,
             }
             for event, callback in self.callbacks.items():
                 self.api.register_callback(tool, event, callback)
@@ -85,10 +92,14 @@ class Monitor:
             self.api.set_local_events(self.tool, self.codes[key], 0)
         self.targets.clear()
         self.codes.clear()
-        self.globals.clear()
+        self.operations.clear()
+        self.receivers.clear()
+        self.class_names.clear()
+        self.pending_readers.clear()
         self.loads.clear()
         self.stores.clear()
         self.watching.clear()
+        self.unread.clear()
 
     def _index(self):
         self._clear_targets()
@@ -97,10 +108,13 @@ class Monitor:
         self.get = env.__getitem__.__code__
         self._target(env.__setitem__.__code__, self.api.events.PY_RETURN)
         self._target(env.__delitem__.__code__, self.api.events.PY_RETURN)
-        indexed = set()
-        for _, _, space in self.state.spaces():
+        for kind, prefix, space in self.state.spaces():
+            if kind == "class":
+                cls_id = id(self.state.namespaces[prefix]())
+                self.class_names[cls_id] = prefix if cls_id not in self.class_names else None
             for func in space.values():
-                if type(func) is classmethod or type(func) is staticmethod:
+                takes_class = type(func) is classmethod
+                if takes_class or type(func) is staticmethod:
                     func = func.__func__
                 if type(func) is not FunctionType:
                     continue
@@ -118,25 +132,37 @@ class Monitor:
                 module = func.__globals__.get("__name__")
                 if type(module) is not str or module not in self.state.namespaces:
                     continue
-                if (key, module) in indexed:
-                    continue
-                indexed.add((key, module))
-                for name in code.co_names:
-                    self.loads.setdefault(("global", module + "." + name), set()).add(key)
-                instructions = code.co_code[::2]
-                if dis.opmap["STORE_GLOBAL"] in instructions or dis.opmap["DELETE_GLOBAL"] in instructions:
+                takes_class = takes_class or (kind == "class" and code.co_name == "__new__")
+                if takes_class and code.co_argcount:
+                    self.receivers[key] = code.co_varnames[0]
+                globals_read, attributes_read, writes = access_flags(func, takes_class)
+                if globals_read:
+                    self.pending_readers[module].add(key)
+                if attributes_read:
+                    self.pending_readers[None].add(key)
+                if writes and key not in self.stores:
                     self.stores.add(key)
                     self._instructions(key)
 
+    def _readers(self, kind, name):
+        if kind == "class":
+            scope = None
+            name = name.rpartition(".")[2]
+        else:
+            scope = name.rpartition(".")[0]
+        # Build the reverse lookup only once a change survives teardown.
+        if scope in self.pending_readers:
+            prefix = scope + "." if scope is not None else ""
+            for key in self.pending_readers.pop(scope):
+                for attr in self.codes[key].co_names:
+                    self.loads[kind, prefix + attr].add(key)
+        return self.loads.get((kind, name), ())
+
     def _instructions(self, key):
-        code = self.codes[key]
-        if key not in self.globals:
-            self.globals[key] = {
-                op.offset: (op.opname == "LOAD_GLOBAL", op.argval)
-                for op in dis.get_instructions(code)
-                if op.opname in ("LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL")
-            }
-        self._target(code, self.targets.get(key, 0) | self.api.events.INSTRUCTION)
+        self._target(self.codes[key], self.targets.get(key, 0) | self.api.events.INSTRUCTION)
+
+    def _unwatch(self, key):
+        self._target(self.codes[key], self.targets[key] & ~self.api.events.INSTRUCTION)
 
     def begin(self):
         self.phase = "setup"
@@ -148,6 +174,7 @@ class Monitor:
         if self.state.revision != self.revision:
             self._index()
         self.thread = threading.get_ident()
+        self.unread.clear()
         changed = self.state.changes
         if not changed and not self.watching and id(self.get) not in self.targets:
             self.active = True
@@ -157,9 +184,16 @@ class Monitor:
         watch_env = bool(self.pending_env)
         if watch_env != bool(self.targets.get(id(self.get))):
             self._target(self.get, self.api.events.PY_START if watch_env else 0)
-        watch = {key for k in changed for key in self.loads.get(k, ())} - self.stores
+        watch = set()
+        for resource in changed:
+            if resource[0] in ("global", "class"):
+                readers = self._readers(*resource)
+                if readers:
+                    watch.update(readers)
+                    self.unread.add(resource)
+        watch.difference_update(self.stores)
         for key in self.watching - watch:
-            self._target(self.codes[key], self.targets[key] & ~self.api.events.INSTRUCTION)
+            self._unwatch(key)
         for key in watch - self.watching:
             self._instructions(key)
         self.watching = watch.intersection(self.targets)
@@ -167,8 +201,6 @@ class Monitor:
 
     def _record(self, frame, key, read):
         if read and (key not in self.state.changes or key in self.reads or key in self.writes):
-            return
-        if threading.get_ident() != self.thread:
             return
         if len(self.reads) + len(self.writes) >= _MAX_EVENTS:
             self.state.limits.add("event limit")
@@ -181,6 +213,7 @@ class Monitor:
                     info["fixture"] = self.fixture
                 target = self.reads if read else self.writes
                 target[key] = info
+                self.unread.discard(key)
                 return
             frame = frame.f_back
 
@@ -210,12 +243,45 @@ class Monitor:
         elif func is tracemalloc.is_tracing:
             self._record(frame, _MEMORY, True)
 
+    def _class_resource(self, frame, receiver, name, read):
+        source, variable = receiver
+        cls = frame.f_locals.get(variable) if source == "local" else dict.get(frame.f_globals, variable)
+        if type(cls) is not type:
+            return None
+        if read:
+            for base in cls.__mro__:
+                if name in vars(base):
+                    cls = base
+                    break
+            else:
+                return None
+        prefix = self.class_names.get(id(cls))
+        if prefix is not None and self.state.namespaces[prefix]() is cls:
+            return ("class", prefix + "." + name)
+        return None
+
     @_event
-    def _global(self, frame, code, offset):
-        event = self.globals[id(code)].get(offset)
+    def _instruction(self, frame, code, offset):
+        key = id(code)
+        events = self.operations.get(key)
+        if events is None:
+            events = operations(code, self.receivers.get(key))
+            self.operations[key] = events
+        event = events.get(offset)
         if not event:
             return self.api.DISABLE
-        read, name = event
+        read, name, receiver = event
+        if read and not self.unread:
+            # A writer can still change the next test, even after every read is known.
+            if key in self.watching:
+                self._unwatch(key)
+                self.watching.remove(key)
+            return
+        if receiver is not None:
+            resource = self._class_resource(frame, receiver, name, read)
+            if resource is not None:
+                self._record(frame, resource, read)
+            return
         module = frame.f_globals.get("__name__")
         owner = sys.modules.get(module) if type(module) is str else None
         if type(owner) is ModuleType and vars(owner) is frame.f_globals:

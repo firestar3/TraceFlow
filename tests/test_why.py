@@ -241,6 +241,35 @@ class WhyTests(unittest.TestCase):
             self.assertEqual(report["verdict"], "unconfirmed")
             self.assertIsNone(change["read"])
 
+    def test_constructor_reads_the_inherited_setting_changed_by_an_earlier_test(self):
+        self.write("""
+            class Settings:
+                initialized = False
+                def __new__(cls):
+                    obj = object.__new__(cls)
+                    obj.first = not cls.initialized
+                    cls.initialized = True
+                    return obj
+            class Child(Settings):
+                pass
+            def test_initialize():
+                Settings()
+            def test_first_use():
+                assert Child().first
+        """)
+        self.run_tests("--traceflow-verify")
+        report, = self.reports()
+        self.assertEqual(report["verdict"], "order reproduced")
+        candidate, = report["candidates"]
+        change, = [c for c in candidate["changes"] if c["name"].endswith(".Settings.initialized")]
+        self.assertEqual(change["kind"], "class")
+        if hasattr(sys, "monitoring"):
+            self.assertEqual(change["write"]["site"], {"file": "test_why_example.py", "line": 7})
+            self.assertEqual(change["read"]["site"], {"file": "test_why_example.py", "line": 6})
+        else:
+            self.assertFalse(change["write"])
+            self.assertIsNone(change["read"])
+
     def test_global_use_and_budget_do_not_change_pytest_status(self):
         self.write("""
             FLAG = False

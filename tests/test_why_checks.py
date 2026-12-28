@@ -18,6 +18,33 @@ from traceflow._why.verify import Verifier, _classify
 FAILURE = {"site": {"file": "sample.py", "line": 14}, "phase": "call", "exception": "ValueError"}
 
 
+class Settings:
+    flag = False
+
+    @classmethod
+    def set_flag(owner, value):
+        owner.flag = value
+
+    @classmethod
+    def enabled(owner):
+        return owner.flag
+
+    def local_flag(self):
+        self.flag = False
+        return self.flag
+
+
+def read_flag():
+    return Settings.flag
+
+
+def update_flag(reset):
+    value = Settings.flag
+    if reset:
+        Settings.flag = False
+    return value
+
+
 class Config:
     rootpath = Path.cwd()
     invocation_params = type("Params", (), {"dir": Path.cwd()})
@@ -193,6 +220,80 @@ class MonitoringTests(unittest.TestCase):
             self.monitor.begin()
             with patch.dict(os.environ, {"TF_AFTER_LIMIT": "on"}):
                 self.assertIn(("env", "TF_AFTER_LIMIT"), self.monitor.writes)
+
+    def track_flag(self):
+        self.addCleanup(setattr, Settings, "flag", Settings.flag)
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+        self.monitor.begin()
+        return "class", __name__ + ".Settings.flag"
+
+    def test_class_read_respects_shadowing_and_does_not_invoke_descriptors(self):
+        class Flag:
+            calls = 0
+
+            def __get__(self, instance, owner):
+                self.calls += 1
+                return True
+
+        class Override(Settings):
+            flag = None
+
+        class Custom(type):
+            pass
+
+        class Special(Settings, metaclass=Custom):
+            pass
+
+        key = self.track_flag()
+        flag = Flag()
+        Settings.set_flag(flag)
+        self.assertIn(key, self.monitor.writes)
+        self.monitor.active = False
+        self.state.advance(RecordedTest("writer", {}), self.monitor.writes)
+        self.monitor.begin()
+        self.assertIsNone(Override.enabled())
+        self.assertFalse(Settings().local_flag())
+        self.assertTrue(Special.enabled())
+        self.assertNotIn(key, self.monitor.reads)
+        self.assertTrue(Settings.enabled())
+        self.assertIn(key, self.monitor.reads)
+        self.assertEqual(flag.calls, 2)
+
+    def test_replacing_a_class_discards_the_previous_assignment_site(self):
+        key = self.track_flag()
+        Settings.flag = True
+        self.assertIn(key, self.monitor.writes)
+        replacement = type("Settings", (), {"flag": None, "__module__": __name__})
+        self.monitor.active = False
+        with patch.object(sys.modules[__name__], "Settings", replacement):
+            self.state.advance(RecordedTest("writer", {}), self.monitor.writes)
+        self.assertFalse(self.state.changes[key].write)
+
+    def test_reader_rearms_each_test_and_writer_stays_active_after_a_read(self):
+        key = self.track_flag()
+        Settings.flag = True
+        self.monitor.active = False
+        self.state.advance(RecordedTest("writer", {}), self.monitor.writes)
+        for _ in range(2):
+            self.monitor.begin()
+            self.assertFalse(self.monitor.reads)
+            for _ in range(10):
+                self.assertTrue(read_flag())
+            self.assertIn(key, self.monitor.reads)
+            mask = sys.monitoring.get_local_events(self.monitor.tool, read_flag.__code__)
+            self.assertFalse(mask & sys.monitoring.events.INSTRUCTION)
+            self.assertTrue(update_flag(False))
+            self.assertFalse(self.monitor.writes)
+            self.monitor.active = False
+        self.monitor.begin()
+        self.assertTrue(update_flag(False))
+        self.assertTrue(update_flag(False))
+        self.assertTrue(update_flag(True))
+        self.assertIn(key, self.monitor.reads)
+        self.assertIn(key, self.monitor.writes)
+        self.assertFalse(read_flag())
 
     def test_shared_code_tracks_reads_in_each_functions_own_module(self):
         self.monitor.install()

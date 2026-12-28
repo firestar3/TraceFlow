@@ -159,13 +159,20 @@ Module filters do not turn off process state tracking.
   out of the history.
 - **CPython 3.12 and newer** can use local
   [monitoring events](https://docs.python.org/3/library/sys.monitoring.html)
-  for environment access, direct global loads and stores, and selected direct
-  `tracemalloc` calls in loaded code. When a test imports a module, Why can
-  record source locations for its functions starting with the next test.
+  for environment access, direct global and class attribute reads and writes,
+  and selected direct `tracemalloc` calls in loaded code. When a test imports
+  a module, Why can record source locations for its functions starting with
+  the next test.
   Why records the active fixture and its scope during setup and cleanup,
   including work done by helpers and finalizers registered during setup.
   It leaves existing debugger and profiler hooks alone.
   If both available tool slots are busy, it continues with boundary comparisons.
+- **Class attributes** can have source locations for direct access through a
+  global class name such as `Settings.flag`, or through the first argument of
+  a class method or `__new__`. If a subclass inherits the setting, Why looks
+  for the class that defines it. It skips ambiguous owners, custom
+  metaclasses and access through instances. Dynamic calls such as
+  `setattr` can leave a change visible only at the test boundary.
 - **Limits** include 128 namespaces, 4,096 bindings, 64 members per sampled
   container, 256 outstanding changes and 256 recorded events per test. The
   report shows at most three earlier tests and 12 resources per test. Why
