@@ -20,6 +20,7 @@ FAILURE = {"site": {"file": "sample.py", "line": 14}, "phase": "call", "exceptio
 
 class Settings:
     flag = False
+    backup = False
 
     @classmethod
     def set_flag(owner, value):
@@ -36,6 +37,10 @@ class Settings:
 
 def read_flag():
     return Settings.flag
+
+
+def choose_flag(backup):
+    return Settings.backup if backup else Settings.flag
 
 
 def update_flag(reset):
@@ -294,6 +299,24 @@ class MonitoringTests(unittest.TestCase):
         self.assertIn(key, self.monitor.reads)
         self.assertIn(key, self.monitor.writes)
         self.assertFalse(read_flag())
+
+    def test_unused_setting_keeps_only_its_own_readers_active(self):
+        flag = self.track_flag()
+        backup = ("class", __name__ + ".Settings.backup")
+        self.addCleanup(setattr, Settings, "backup", Settings.backup)
+        Settings.flag = Settings.backup = True
+        self.monitor.active = False
+        self.state.advance(RecordedTest("writer", {}), self.monitor.writes)
+        self.monitor.begin()
+
+        for _ in range(3):
+            self.assertTrue(read_flag())
+        mask = sys.monitoring.get_local_events(self.monitor.tool, read_flag.__code__)
+        self.assertFalse(mask & sys.monitoring.events.INSTRUCTION)
+        self.assertTrue(choose_flag(False))
+        self.assertEqual(set(self.monitor.reads), {flag})
+        self.assertTrue(choose_flag(True))
+        self.assertEqual(set(self.monitor.reads), {flag, backup})
 
     def test_shared_code_tracks_reads_in_each_functions_own_module(self):
         self.monitor.install()

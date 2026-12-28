@@ -13,6 +13,10 @@ from pathlib import Path
 import pytest
 
 KEY = "TRACEFLOW_BENCHMARK_DEMO"
+COUNTS = {
+    "python_calls": 72, "waiting": 36, "watched": 50, "changed": 50,
+    "repeated_global": 12, "repeated_class": 12,
+}
 
 
 def price(item):
@@ -46,9 +50,47 @@ def test_changed(repeat):
         assert os.getenv(KEY) == "1"
 
 
+fee = 1
+
+
+class Pricing:
+    rate = 1
+
+
+def read_fee():
+    return fee
+
+
+def read_rate():
+    return Pricing.rate
+
+
+@pytest.fixture(scope="module")
+def changed_prices():
+    global fee
+    original = fee, Pricing.rate
+    fee, Pricing.rate = 2, 3
+    yield
+    fee, Pricing.rate = original
+
+
+def test_change_prices(changed_prices):
+    assert read_fee() == 2 and read_rate() == 3
+
+
+@pytest.mark.parametrize("repeat", range(12))
+def test_repeated_global(changed_prices, repeat):
+    assert sum(read_fee() for _ in range(10_000)) == 20_000
+
+
+@pytest.mark.parametrize("repeat", range(12))
+def test_repeated_class(changed_prices, repeat):
+    assert sum(read_rate() for _ in range(10_000)) == 30_000
+
+
 class Timer:
     def __init__(self):
-        self.times = {key: [] for key in ("python_calls", "waiting", "watched", "changed")}
+        self.times = {key: [] for key in COUNTS}
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item):
@@ -83,7 +125,7 @@ def measure(mode):
         rc = pytest.main(args, plugins=[clock])
     timer = clock.timer
     os.environ.pop(KEY, None)
-    if rc or [len(v) for v in timer.times.values()] != [72, 36, 50, 50]:
+    if rc or any(len(timer.times[kind]) != count for kind, count in COUNTS.items()):
         raise RuntimeError(out.getvalue())
     return {key: statistics.median(times) for key, times in timer.times.items()}
 

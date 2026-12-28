@@ -45,9 +45,9 @@ to search earlier tests. Only enable verification where tests are safe to repeat
   fixtures. It can distinguish reads from functions that share compiled code
   but use different module globals.
 - On CPython 3.12 and later, Why can show where a test changed a class setting
-  and where a later test read it, including through a subclass. Why stops
-  monitoring repeated reads in read-only functions once it has recorded the
-  relevant accesses for that test.
+  and where a later test read it, including through a subclass. Why can stop
+  monitoring a read-only function once it has observed all the changed
+  settings that function can read, even if other settings remain unread.
 - `watch` accepts partials and callable instances without a `__name__`, including
   async callables. Variable tracking ignores non-string keys in `locals()`.
 - Source builds use Flit Core to declare the MIT license in package metadata

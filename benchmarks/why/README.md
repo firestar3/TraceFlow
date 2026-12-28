@@ -148,5 +148,13 @@ Compare plain pytest, an installed but inactive plugin and `--traceflow=why`.
 Each round includes 72 calculation tests, 36 tests with a short sleep and
 two groups of 50 tests reading an environment variable 50 times. Between
 groups a passing test changes the setting. This exercises both idle recording
-and recording a previously changed setting. Measure your suite as well.
-Small test timings vary with the host, plugin mix and project size.
+and recording a previously changed setting.
+
+Two more groups of 12 tests measure repeated reads. An earlier test changes a
+module global and a class attribute. Each test reads just one of the two
+settings 10,000 times. On CPython 3.12 or later, compare `repeated_global` and
+`repeated_class` across modes to see how much time Why adds when a second
+change remains unread. The fixture restores both prices after the module.
+
+Measure your suite as well. Small test timings vary with the host, plugin
+mix and project size.

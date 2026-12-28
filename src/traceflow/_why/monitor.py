@@ -44,7 +44,8 @@ class Monitor:
         self.operations = {}
         self.receivers = {}
         self.class_names = {}
-        self.unread = set()
+        self.unread = {}
+        self.waiting_for = {}
         self.loads = defaultdict(set)
         self.pending_readers = defaultdict(set)
         self.stores = set()
@@ -100,6 +101,7 @@ class Monitor:
         self.stores.clear()
         self.watching.clear()
         self.unread.clear()
+        self.waiting_for.clear()
 
     def _index(self):
         self._clear_targets()
@@ -175,6 +177,7 @@ class Monitor:
             self._index()
         self.thread = threading.get_ident()
         self.unread.clear()
+        self.waiting_for.clear()
         changed = self.state.changes
         if not changed and not self.watching and id(self.get) not in self.targets:
             self.active = True
@@ -190,7 +193,7 @@ class Monitor:
                 readers = self._readers(*resource)
                 if readers:
                     watch.update(readers)
-                    self.unread.add(resource)
+                    self.unread[resource] = readers
         watch.difference_update(self.stores)
         for key in self.watching - watch:
             self._unwatch(key)
@@ -199,8 +202,12 @@ class Monitor:
         self.watching = watch.intersection(self.targets)
         self.active = True
 
-    def _record(self, frame, key, read):
-        if read and (key not in self.state.changes or key in self.reads or key in self.writes):
+    def _record(self, frame, key, read, reader=None):
+        if read and key not in self.state.changes:
+            return
+        if read and (key in self.reads or key in self.writes):
+            if reader is not None:
+                self._retire_if_done(reader)
             return
         if len(self.reads) + len(self.writes) >= _MAX_EVENTS:
             self.state.limits.add("event limit")
@@ -213,7 +220,7 @@ class Monitor:
                     info["fixture"] = self.fixture
                 target = self.reads if read else self.writes
                 target[key] = info
-                self.unread.discard(key)
+                self.unread.pop(key, None)
                 return
             frame = frame.f_back
 
@@ -260,6 +267,16 @@ class Monitor:
             return ("class", prefix + "." + name)
         return None
 
+    def _retire_if_done(self, key):
+        if key not in self.watching or self.waiting_for.get(key) in self.unread:
+            return
+        for change, readers in self.unread.items():
+            if key in readers:
+                self.waiting_for[key] = change
+                return
+        self._unwatch(key)
+        self.watching.remove(key)
+
     @_event
     def _instruction(self, frame, code, offset):
         key = id(code)
@@ -273,19 +290,17 @@ class Monitor:
         read, name, receiver = event
         if read and not self.unread:
             # A writer can still change the next test, even after every read is known.
-            if key in self.watching:
-                self._unwatch(key)
-                self.watching.remove(key)
+            self._retire_if_done(key)
             return
         if receiver is not None:
             resource = self._class_resource(frame, receiver, name, read)
             if resource is not None:
-                self._record(frame, resource, read)
+                self._record(frame, resource, read, key)
             return
         module = frame.f_globals.get("__name__")
         owner = sys.modules.get(module) if type(module) is str else None
         if type(owner) is ModuleType and vars(owner) is frame.f_globals:
-            self._record(frame, ("global", module + "." + name), read)
+            self._record(frame, ("global", module + "." + name), read, key)
 
     def close(self):
         self.active = False
