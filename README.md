@@ -249,7 +249,7 @@ for copies of sensitive values before sharing a trace.
 | `track_return` | `bool` | `True` | Set to `False` to log `<hidden>` instead of the actual return value |
 | `assert_return` | `callable` | `None` | Function to validate the return value. Logs a `[WARNING]` if it fails |
 | `export_json` | `bool` | `False` | Outputs structured JSON logs instead of visual text trees |
-| `thread_safe` | `bool` | `False` | Buffer output until the outer call finishes |
+| `thread_safe` | `bool` | `False` | Keep buffered call trees together on stdout or in a file within one process |
 
 ### Global controls
 

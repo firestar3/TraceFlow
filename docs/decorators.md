@@ -199,11 +199,14 @@ fibonacci(3)
 # -> Trace written to trace_output.txt
 ```
 
-Create the parent directory first. If a write fails, the decorator or block
-issues a `RuntimeWarning` with the destination and error type. It keeps trying
-on later writes and suppresses repeated warnings until a write succeeds.
-TraceFlow keeps trace data out of the warning and does not redirect it to
-stdout. A configured logger takes precedence over `export_path`.
+Create the parent directory first. A configured logger takes precedence over
+`export_path`. If a file, stdout or logger raises an error while receiving a
+trace, the watched code still runs and keeps its return value or exception.
+TraceFlow issues a `RuntimeWarning` with the destination and error type. It
+omits the trace and the error message, and never sends a failed export to
+another destination. Each decorator or block retries on later writes and
+suppresses repeated warnings until a write succeeds. A logger that handles
+its own errors may report them separately.
 
 ---
 
@@ -582,7 +585,15 @@ parse_data(42)
 
 ## 18. Multi-Threading Support
 
-`thread_safe=True` buffers each call tree until its root returns. Concurrent threads may still write to the same destination at the same time. Use a logger if you need serialized writes.
+`thread_safe=True` buffers a call tree until the outer buffered call or block
+finishes. Async functions buffer automatically. Within one process, TraceFlow
+serializes buffered writes to stdout and to files. Consecutive lines from
+one file exporter share a handle. The watched functions can run concurrently.
+
+Use the option on every root that writes to a shared destination. Unbuffered
+calls, ordinary application output and other processes can still interleave.
+Switching destinations splits a tree into separate groups. Loggers receive
+one record per line and handle their own synchronization.
 
 ```python
 import concurrent.futures

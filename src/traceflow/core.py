@@ -185,7 +185,8 @@ def watch(
         assert_return (callable): A function that takes the return value and returns a bool.
             If False, logs an assertion warning in the trace.
         export_json (bool): Emit one JSON record per completed call.
-        thread_safe (bool): Buffer trace lines until the outer buffered call finishes.
+        thread_safe (bool): Buffer each call tree and serialize its stdout or
+            file writes with other buffered calls in this process.
 
     Returns:
         The decorated function (sync or async wrapper).
@@ -434,7 +435,8 @@ class watch_block:
         logger (logging.Logger): Emit trace lines via a Python logger.
         log_level (int): Logging level (default DEBUG).
         export_json (bool): Emit one JSON record per completed block.
-        thread_safe (bool): Buffer trace lines until the outer buffered scope exits.
+        thread_safe (bool): Buffer the block and serialize its stdout or file
+            writes with other buffered calls in this process.
     """
 
     def __init__(self, name, *, track_time=True, truncate_len=50,

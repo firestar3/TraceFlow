@@ -1,40 +1,82 @@
 """Route trace lines and captured stdout without mixing the two."""
 
+import os
 import sys as _sys
 import threading as _threading
 import warnings
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+from itertools import groupby
+from operator import itemgetter
 
 from ._scope import ScopedValue
 
 _print_capturer_active = ScopedValue('print_capturer_active')
 _log_buffer = ScopedValue('log_buffer')
-_stdout_lock = _threading.Lock()
+_no_lock = nullcontext()
 class_name = type.__dict__["__name__"].__get__
 _ASCII_TREE = str.maketrans({"│": "|", "├": "+", "└": "`", "─": "-", "·": "*"})
 
 
+def _reset_locks():
+    """A forked child cannot wait for a writer thread left in the parent."""
+    global _stdout_lock, _stream_lock, _file_lock
+    _stdout_lock = _threading.Lock()
+    _stream_lock = _threading.RLock()
+    _file_lock = _threading.RLock()
+
+
+_reset_locks()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_locks)
+
+
 def print_text(message, file=None):
+    stream = _sys.stdout if file is None else file
+    if stream is None:
+        return
     try:
-        print(message, file=file)
+        stream.write(message + "\n")
     except UnicodeEncodeError:
         text = message.translate(_ASCII_TREE).encode("ascii", "backslashreplace").decode("ascii")
-        print(text, file=file)
+        stream.write(text + "\n")
 
 
-def _emit(log, msg):
-    """Keep trace output separate from the application's own print calls."""
-    buffer = _log_buffer.get()
-    if buffer is not None:
-        buffer.append((log, msg))
-    elif _print_capturer_active.get() is None:
-        log(msg)
-    else:
-        token = _print_capturer_active.set(None)
-        try:
-            log(msg)
-        finally:
-            _print_capturer_active.reset(token)
+def _write_lock(entry):
+    output = entry[0]
+    if output.logger is not None:
+        return _no_lock
+    return _stream_lock if output.path is None else _file_lock
+
+
+def _flush_files(entries):
+    """Reuse the handle for adjacent lines and resume after a failed write."""
+    for output, batch in groupby(entries, itemgetter(0)):
+        messages = map(itemgetter(1), batch)
+        for message in messages:
+            output._write(message, messages)
+
+
+def _outside_capture(write, value):
+    token = _print_capturer_active.set(None)
+    try:
+        write(value)
+    finally:
+        _print_capturer_active.reset(token)
+
+
+def _flush(lines):
+    if len(lines) == 1:
+        output, message = lines[0]
+        with _write_lock(lines[0]):
+            output._write(message)
+        return
+    for lock, entries in groupby(lines, _write_lock):
+        with lock:
+            if lock is _file_lock:
+                _flush_files(entries)
+            else:
+                for output, message in entries:
+                    output._write(message)
 
 
 class LogBuffer:
@@ -47,9 +89,10 @@ class LogBuffer:
         parent = _log_buffer.get()
         if parent is not None:
             parent.extend(self.lines)
+        elif _print_capturer_active.get() is None:
+            _flush(self.lines)
         else:
-            for log, msg in self.lines:
-                _emit(log, msg)
+            _outside_capture(_flush, self.lines)
 
 
 class _MultiplexingStdout:
@@ -127,38 +170,47 @@ class Output:
         self._warned = False
 
     def __call__(self, message):
-        if self.logger is not None:
-            _emit(self._log, message)
-        elif self.path:
-            _emit(self._append, message)
+        buffer = _log_buffer.get()
+        if buffer is not None:
+            buffer.append((self, message))
+        elif _print_capturer_active.get() is None:
+            self._write(message)
         else:
-            _emit(print_text, message)
+            _outside_capture(self._write, message)
 
-    def _log(self, message):
-        import logging
-        level = self.level if self.level is not None else logging.DEBUG
-        self.logger.log(level, message)
-
-    def _append(self, message):
+    def _write(self, message, following=()):
+        destination = None
         try:
-            with open(self.path, "a", encoding="utf-8") as stream:
-                stream.write(message + "\n")
-        except (OSError, ValueError, TypeError, OverflowError) as error:
-            if self._warned:
-                return
-            self._warned = True
+            if self.logger is not None:
+                import logging
+                destination = "logger"
+                level = self.level if self.level is not None else logging.DEBUG
+                self.logger.log(level, message)
+            elif self.path:
+                with open(os.fspath(self.path), "a", encoding="utf-8") as stream:
+                    stream.write(message + "\n")
+                    if following:
+                        stream.writelines(line + "\n" for line in following)
+            else:
+                destination = "stdout"
+                print_text(message)
+        except Exception as error:  # noqa: BLE001
+            if not self._warned:
+                self._warned = True
+                self._warn(destination, error)
+        else:
+            self._warned = False
+
+    def _warn(self, destination, error):
+        if destination is None:
             destination = "<export path>"
             with suppress(Exception):
                 destination = str.__str__(str(self.path))
-            try:
-                warnings.warn(
-                    f"TraceFlow could not write to {destination} ({class_name(type(error))}). "
-                    "Trace output may be incomplete.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            except RuntimeWarning:
-                # A warnings-as-errors filter must not replace the application's result or exception.
-                pass
-        else:
-            self._warned = False
+        # A warnings-as-errors filter must not replace the application's result or exception.
+        with suppress(Exception):
+            warnings.warn(
+                f"TraceFlow could not write to {destination} ({class_name(type(error))}). "
+                "Trace output may be incomplete.",
+                RuntimeWarning,
+                stacklevel=3,
+            )

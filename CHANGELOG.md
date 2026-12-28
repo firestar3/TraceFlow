@@ -38,6 +38,12 @@ to search earlier tests. Only enable verification where tests are safe to repeat
   assigned to `**kwargs` during variable tracing. Exceptions retain their
   original type even when a custom formatter fails.
 - Trace output falls back to ASCII on streams that cannot encode the call tree.
+- Broken stdout and logger writes warn without skipping watched code or
+  replacing its exception. Buffered traces keep nested calls together on
+  stdout and in files. Consecutive lines from one file exporter share a handle.
+- Why follows fixture setup and cleanup, including helpers shared by several
+  fixtures. It can distinguish reads from functions that share compiled code
+  but use different module globals.
 - `watch` accepts partials and callable instances without a `__name__`, including
   async callables. Variable tracking ignores non-string keys in `locals()`.
 - Source builds use Flit Core to declare the MIT license in package metadata
