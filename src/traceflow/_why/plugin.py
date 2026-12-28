@@ -4,7 +4,6 @@ import os
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
-from types import FunctionType, MethodType
 
 import pytest
 
@@ -106,21 +105,31 @@ class Why:
                         self.history.append(self.current)
             self.current = None
 
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_fixture_setup(self, fixturedef):
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_fixture_setup(self, fixturedef, request):
+        """Pytest runs finalizers in reverse order, so enter and leave surround cleanup too."""
         monitor = self.monitor
-        if not monitor or not monitor.active:
+        if not monitor or not monitor.active or monitor.tool is None:
             yield
             return
-        previous = monitor.fixture
-        monitor.fixture = {"name": printable(fixturedef.argname), "scope": fixturedef.scope}
-        func = fixturedef.func
-        if type(func) is FunctionType or type(func) is MethodType:
-            monitor.fixtures[func.__code__] = monitor.fixture
+        fixture = {"name": printable(fixturedef.argname), "scope": request.scope}
+        previous = None
+
+        def enter():
+            nonlocal previous
+            previous = monitor.fixture
+            monitor.fixture = fixture
+
+        def leave():
+            monitor.fixture = previous
+
+        request.addfinalizer(leave)
+        enter()
         try:
             yield
         finally:
-            monitor.fixture = previous
+            leave()
+            request.addfinalizer(enter)
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_call(self):

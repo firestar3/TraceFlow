@@ -194,6 +194,28 @@ class MonitoringTests(unittest.TestCase):
             with patch.dict(os.environ, {"TF_AFTER_LIMIT": "on"}):
                 self.assertIn(("env", "TF_AFTER_LIMIT"), self.monitor.writes)
 
+    def test_shared_code_tracks_reads_in_each_functions_own_module(self):
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+
+        def read():
+            return FAILURE
+
+        first, second = [types.ModuleType(__name__ + suffix) for suffix in (".first", ".second")]
+        with patch.dict(sys.modules, {m.__name__: m for m in (first, second)}):
+            for module in (first, second):
+                module.FAILURE = False
+                module.read = types.FunctionType(read.__code__, vars(module))
+            self.state.advance(RecordedTest("import", {}), {})
+            second.FAILURE = True
+            self.state.advance(RecordedTest("writer", {}), {})
+            self.monitor.begin()
+            self.assertFalse(first.read())
+            self.assertFalse(self.monitor.reads)
+            self.assertTrue(second.read())
+            self.assertEqual(set(self.monitor.reads), {("global", second.__name__ + ".FAILURE")})
+
     def test_distinct_modules_with_equivalent_code_and_replaced_functions(self):
         self.monitor.install()
         if self.monitor.tool is None:

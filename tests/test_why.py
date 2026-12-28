@@ -94,6 +94,50 @@ class WhyTests(unittest.TestCase):
         self.assertIn("test_first.py::test_enable", summary)
         self.assertNotIn("private", summary + json.dumps(report))
 
+    @unittest.skipUnless(hasattr(sys, "monitoring"), "requires local monitoring")
+    def test_fixture_labels_follow_setup_and_cleanup_not_shared_function_code(self):
+        self.write("""
+            import os
+            import pytest
+            def seed(value=False):
+                if value:
+                    os.environ["TRACEFLOW_TEST_FLAG"] = "direct"
+            as_fixture = pytest.fixture(name="seed_data")(seed)
+
+            def cleanup(key):
+                os.environ[key] = "cleanup"
+
+            def make(key):
+                @pytest.fixture
+                def resource(request):
+                    request.addfinalizer(lambda: cleanup(key + "_HELPER"))
+                    yield
+                    os.environ[key] = "yes"
+                return resource
+
+            first = make("TF_FIRST")
+            second = make("TF_SECOND")
+
+            def test_start(seed_data, first, second):
+                seed(True)
+
+            def test_end():
+                keys = ["TF_FIRST", "TF_SECOND", "TF_FIRST_HELPER", "TF_SECOND_HELPER"]
+                values = [os.getenv(key) for key in keys]
+                assert not os.getenv("TRACEFLOW_TEST_FLAG") and not any(values)
+        """)
+        self.run_tests()
+        report, = self.reports()
+        candidate, = report["candidates"]
+        writes = {c["name"]: c["write"] for c in candidate["changes"]}
+        self.assertEqual(writes["TRACEFLOW_TEST_FLAG"]["phase"], "call")
+        self.assertNotIn("fixture", writes["TRACEFLOW_TEST_FLAG"])
+        for fixture in ("first", "second"):
+            for suffix in ("", "_HELPER"):
+                write = writes["TF_" + fixture.upper() + suffix]
+                self.assertEqual(write["phase"], "teardown")
+                self.assertEqual(write["fixture"], {"scope": "function", "name": fixture})
+
     def test_no_reruns_by_default_parameters_and_values_stay_local(self):
         self.write("""
             import os
@@ -243,6 +287,8 @@ class WhyTests(unittest.TestCase):
         if hasattr(sys, "monitoring"):
             self.assertEqual(change["write"]["phase"], "teardown")
             self.assertEqual(change["read"]["phase"], "setup")
+            self.assertEqual(change["write"]["fixture"]["name"], "leaky")
+            self.assertEqual(change["read"]["fixture"]["name"], "check")
 
     def test_replay_disabled_on_an_incomplete_selection(self):
         self.write("""

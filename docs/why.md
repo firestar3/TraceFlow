@@ -162,8 +162,9 @@ Module filters do not turn off process state tracking.
   for environment access, direct global loads and stores, and selected direct
   `tracemalloc` calls in loaded code. When a test imports a module, Why can
   record source locations for its functions starting with the next test.
-  A fixture attribution includes its scope
-  when available. Why leaves existing debugger and profiler hooks alone.
+  Why records the active fixture and its scope during setup and cleanup,
+  including work done by helpers and finalizers registered during setup.
+  It leaves existing debugger and profiler hooks alone.
   If both available tool slots are busy, it continues with boundary comparisons.
 - **Limits** include 128 namespaces, 4,096 bindings, 64 members per sampled
   container, 256 outstanding changes and 256 recorded events per test. The

@@ -35,7 +35,6 @@ class Monitor:
         self.active = False
         self.phase = "setup"
         self.fixture = None
-        self.fixtures = {}
         self.codes = {}
         self.targets = {}
         self.callbacks = {}
@@ -98,6 +97,7 @@ class Monitor:
         self.get = env.__getitem__.__code__
         self._target(env.__setitem__.__code__, self.api.events.PY_RETURN)
         self._target(env.__delitem__.__code__, self.api.events.PY_RETURN)
+        indexed = set()
         for _, _, space in self.state.spaces():
             for func in space.values():
                 if type(func) is classmethod or type(func) is staticmethod:
@@ -106,17 +106,21 @@ class Monitor:
                     continue
                 code = func.__code__
                 key = id(code)
-                if key in self.codes or not self.state.sources.relative(code.co_filename):
-                    continue
-                if len(self.codes) >= _MAX_CODES:
-                    self.state.limits.add("code limit")
-                    return
-                self.codes[key] = code
-                if "tracemalloc" in code.co_names or "_tracemalloc" in code.co_names:
-                    self._target(code, self.api.events.CALL)
+                if key not in self.codes:
+                    if not self.state.sources.relative(code.co_filename):
+                        continue
+                    if len(self.codes) >= _MAX_CODES:
+                        self.state.limits.add("code limit")
+                        return
+                    self.codes[key] = code
+                    if "tracemalloc" in code.co_names or "_tracemalloc" in code.co_names:
+                        self._target(code, self.api.events.CALL)
                 module = func.__globals__.get("__name__")
                 if type(module) is not str or module not in self.state.namespaces:
                     continue
+                if (key, module) in indexed:
+                    continue
+                indexed.add((key, module))
                 for name in code.co_names:
                     self.loads.setdefault(("global", module + "." + name), set()).add(key)
                 instructions = code.co_code[::2]
@@ -173,9 +177,8 @@ class Monitor:
             site = self.state.sources.location(frame)
             if site:
                 info = {"phase": self.phase, "site": site}
-                fixture = self.fixture or self.fixtures.get(frame.f_code)
-                if fixture:
-                    info["fixture"] = fixture
+                if self.fixture:
+                    info["fixture"] = self.fixture
                 target = self.reads if read else self.writes
                 target[key] = info
                 return
