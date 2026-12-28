@@ -13,6 +13,7 @@ from .instructions import access_flags, operations
 _MEMORY = ("process", "tracemalloc")
 _MAX_EVENTS = 256
 _MAX_CODES = 4096
+_REPEATS_BEFORE_DISABLE = 2
 
 
 def _event(callback):
@@ -49,6 +50,7 @@ class Monitor:
         self.planned_changes = None
         self.planned_readers = {}
         self.rearm = set()
+        self.repeat_counts = {}
         self.waiting_for = {}
         self.last_offsets = {}
         self.pending_names = None
@@ -113,6 +115,7 @@ class Monitor:
         self.planned_changes = None
         self.planned_readers.clear()
         self.rearm.clear()
+        self.repeat_counts.clear()
         self.waiting_for.clear()
         self.last_offsets.clear()
         self.pending_names = None
@@ -249,6 +252,7 @@ class Monitor:
                     if key in self.watching:
                         self._unwatch(key)
                     self.planned_changes = None
+        self.repeat_counts = dict.fromkeys(self.rearm, _REPEATS_BEFORE_DISABLE)
         self.rearm.clear()
 
     def _select_readers(self, changed):
@@ -378,6 +382,10 @@ class Monitor:
                 self.rearm.add(key)
                 return
             elif not self._name_pending(name) and (prior is None or not self._name_pending(prior)):
+                repeats = self.repeat_counts.get(key, 0)
+                if repeats < _REPEATS_BEFORE_DISABLE:
+                    self.repeat_counts[key] = repeats + 1
+                    return
                 self.rearm.add(key)
                 return self.api.DISABLE
         elif read and not self.unread:

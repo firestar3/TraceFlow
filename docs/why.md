@@ -180,10 +180,13 @@ Module filters do not turn off process state tracking.
 - **Repeated reads** keep the first observed location for each changed
   setting in a test. For example, a pricing helper might read its regular
   rate thousands of times before it reads a changed discount. Why can skip
-  repeated reads of the rate while still watching for the discount. Each
-  test starts with fresh read locations, even when the same settings remain
-  changed. If two modules both define a setting called `rate`, reading one
-  still leaves the other available as evidence.
+  repeated reads of the rate while still watching for the discount. For
+  short runs, handling a few more reads can cost less than resetting the
+  monitor. Why skips repeats sooner if it already had to resume tracking
+  that function for this test. Each test starts with fresh read locations,
+  even when the same settings remain changed. If two modules both define a
+  setting called `rate`, reading one still leaves the other available as
+  evidence.
 - **Class attributes** can have source locations for direct access through a
   global class name such as `Settings.flag`, or through the first argument of
   a class method or `__new__`. If a subclass inherits the setting, Why looks

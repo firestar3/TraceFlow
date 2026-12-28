@@ -366,6 +366,25 @@ class MonitoringTests(unittest.TestCase):
         self.assertTrue(choose_flag(True))
         self.assertEqual(set(self.monitor.reads), {flag, backup})
 
+    def test_short_branches_only_rearm_after_sustained_repeats(self):
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+        rate = ("global", __name__ + ".RATE")
+        surcharge = ("global", __name__ + ".SURCHARGE")
+        reader = id(choose_rate.__code__)
+        with patch.multiple(sys.modules[__name__], RATE=10, SURCHARGE=20):
+            self.state.advance(RecordedTest("prices", {}), {})
+            for calls, rearm in ((2, False), (3, False), (10, True), (2, True), (1, False), (2, False)):
+                self.monitor.begin()
+                for _ in range(calls):
+                    self.assertEqual(choose_rate(False), 21)
+                self.assertEqual(set(self.monitor.reads), {surcharge})
+                self.assertEqual(reader in self.monitor.rearm, rearm)
+                self.assertEqual(choose_rate(True), 11)
+                self.assertEqual(set(self.monitor.reads), {rate, surcharge})
+                self.monitor.active = False
+
     def test_a_hot_branch_keeps_the_other_branch_and_rearms_next_test(self):
         flag, regular, backup = self.change_flags("regular", "backup")
         for _ in range(2):
