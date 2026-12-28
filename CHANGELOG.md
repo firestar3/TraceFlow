@@ -48,6 +48,10 @@ to search earlier tests. Only enable verification where tests are safe to repeat
   and where a later test read it, including through a subclass. Why can stop
   monitoring a read-only function once it has observed all the changed
   settings that function can read, even if other settings remain unread.
+- Why reuses the list of functions to watch across tests with the same
+  changed settings. It can skip repeated reads on one branch while waiting
+  for a setting on another. If another tool already watches instructions
+  in a function, Why leaves those events to that tool and reports the limit.
 - `watch` accepts partials and callable instances without a `__name__`, including
   async callables. Variable tracking ignores non-string keys in `locals()`.
 - Source builds use Flit Core to declare the MIT license in package metadata

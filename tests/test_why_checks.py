@@ -20,6 +20,7 @@ FAILURE = {"site": {"file": "sample.py", "line": 14}, "phase": "call", "exceptio
 
 class Settings:
     flag = False
+    regular = False
     backup = False
 
     @classmethod
@@ -41,6 +42,10 @@ def read_flag():
 
 def choose_flag(backup):
     return Settings.backup if backup else Settings.flag
+
+
+def read_pair(backup):
+    return Settings.flag, Settings.backup if backup else Settings.regular
 
 
 def update_flag(reset):
@@ -318,6 +323,83 @@ class MonitoringTests(unittest.TestCase):
         self.assertTrue(choose_flag(True))
         self.assertEqual(set(self.monitor.reads), {flag, backup})
 
+    def change_flags(self, *extra):
+        keys = [self.track_flag()]
+        Settings.flag = True
+        for name in extra:
+            self.addCleanup(setattr, Settings, name, getattr(Settings, name))
+            setattr(Settings, name, True)
+            keys.append(("class", f"{__name__}.Settings.{name}"))
+        self.monitor.active = False
+        self.state.advance(RecordedTest("writer", {}), self.monitor.writes)
+        return keys
+
+    def test_same_changes_reuse_readers_but_not_read_locations(self):
+        flag, backup = self.change_flags("backup")
+        self.monitor.begin()
+        self.monitor.phase = "call"
+        self.assertTrue(read_flag())
+        self.assertTrue(read_flag())
+        self.assertTrue(choose_flag(False))
+        self.assertEqual(self.monitor.reads[flag]["phase"], "call")
+
+        self.monitor.active = False
+        self.state.advance(RecordedTest("first reader", {}), self.monitor.writes)
+        with patch.object(self.monitor, "_readers", wraps=self.monitor._readers) as lookup:
+            self.monitor.begin()
+            lookup.assert_not_called()
+        self.assertFalse(self.monitor.reads)
+        self.assertTrue(read_flag())
+        self.assertEqual(self.monitor.reads[flag]["phase"], "setup")
+        self.assertTrue(choose_flag(True))
+        self.assertEqual(set(self.monitor.reads), {flag, backup})
+
+    def test_a_hot_branch_keeps_the_other_branch_and_rearms_next_test(self):
+        flag, regular, backup = self.change_flags("regular", "backup")
+        for _ in range(2):
+            self.monitor.begin()
+            for _ in range(10):
+                self.assertEqual(read_pair(False), (True, True))
+            with patch.object(self.monitor, "_class_resource", wraps=self.monitor._class_resource) as resolve:
+                self.assertEqual(read_pair(False), (True, True))
+                resolve.assert_not_called()
+            self.assertEqual(set(self.monitor.reads), {flag, regular})
+            self.assertEqual(read_pair(True), (True, True))
+            self.assertEqual(set(self.monitor.reads), {flag, regular, backup})
+            self.monitor.active = False
+
+    def test_swapping_changed_settings_reselects_readers(self):
+        flag, = self.change_flags()
+        backup = ("class", __name__ + ".Settings.backup")
+        self.addCleanup(setattr, Settings, "backup", Settings.backup)
+        self.monitor.begin()
+        self.assertTrue(read_flag())
+        self.assertEqual(set(self.monitor.reads), {flag})
+        Settings.flag = False
+        Settings.backup = True
+        self.monitor.active = False
+        self.state.advance(RecordedTest("swap", {}), self.monitor.writes)
+        self.monitor.begin()
+        mask = sys.monitoring.get_local_events(self.monitor.tool, read_flag.__code__)
+        self.assertFalse(mask & sys.monitoring.events.INSTRUCTION)
+        self.assertTrue(choose_flag(True))
+        self.assertEqual(set(self.monitor.reads), {backup})
+
+    def test_retries_readers_after_the_code_limit(self):
+        flag, = self.change_flags()
+        for _ in range(2):
+            with patch("traceflow._why.monitor._MAX_CODES", len(self.monitor.targets)):
+                self.monitor.begin()
+                self.assertTrue(read_flag())
+                self.assertFalse(self.monitor.reads)
+                self.assertNotIn(id(read_flag.__code__), self.monitor.watching)
+            self.monitor.active = False
+            self.monitor.begin()
+            self.assertTrue(read_flag())
+            self.assertTrue(read_flag())
+            self.assertIn(flag, self.monitor.reads)
+            self.monitor.active = False
+
     def test_shared_code_tracks_reads_in_each_functions_own_module(self):
         self.monitor.install()
         if self.monitor.tool is None:
@@ -339,6 +421,91 @@ class MonitoringTests(unittest.TestCase):
             self.assertFalse(self.monitor.reads)
             self.assertTrue(second.read())
             self.assertEqual(set(self.monitor.reads), {("global", second.__name__ + ".FAILURE")})
+
+            self.monitor.active = False
+            first.FAILURE = True
+            self.state.advance(RecordedTest("second writer", {}), {})
+            for early, late in ((first, second), (second, first)):
+                self.monitor.begin()
+                for _ in range(10):
+                    self.assertTrue(early.read())
+                self.assertEqual(set(self.monitor.reads), {("global", early.__name__ + ".FAILURE")})
+                self.assertTrue(late.read())
+                self.assertEqual(len(self.monitor.reads), 2)
+                self.monitor.active = False
+
+    def test_replacing_a_reader_invalidates_the_selection_for_the_same_names(self):
+        flag = self.track_flag()
+        Settings.flag = True
+        module = sys.modules[__name__]
+        previous = read_flag
+        for _ in range(2):
+            replacement = types.FunctionType(previous.__code__.replace(), vars(module))
+            with patch.object(module, "read_flag", replacement):
+                self.monitor.active = False
+                self.state.advance(RecordedTest("replace", {}), self.monitor.writes)
+                self.monitor.begin()
+                self.assertEqual(sys.monitoring.get_local_events(self.monitor.tool, previous.__code__), 0)
+                self.assertTrue(read_flag())
+                self.assertIn(flag, self.monitor.reads)
+            previous = replacement
+
+    def test_reader_bound_to_different_globals_during_a_test(self):
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+
+        def read():
+            return FAILURE
+
+        first, second = [types.ModuleType(__name__ + suffix) for suffix in (".first", ".second")]
+        with patch.dict(sys.modules, {m.__name__: m for m in (first, second)}):
+            for module in (first, second):
+                module.FAILURE = 0
+                module.read = types.FunctionType(read.__code__.replace(), vars(module))
+            self.state.advance(RecordedTest("import", {}), {})
+            first.FAILURE, second.FAILURE = 1, 2
+            self.state.advance(RecordedTest("writer", {}), {})
+            self.monitor.begin()
+            self.assertEqual(first.read(), 1)
+            rebound = types.FunctionType(first.read.__code__, vars(second))
+            self.assertEqual(rebound(), 2)
+            expected = {("global", m.__name__ + ".FAILURE") for m in (first, second)}
+            self.assertEqual(set(self.monitor.reads), expected)
+
+    def test_other_instruction_listener_keeps_its_events_and_why_can_retry(self):
+        api = sys.monitoring
+        if any(api.get_tool(i) is not None for i in (3, 4)):
+            self.skipTest("requires two free monitoring slots")
+        calls = []
+
+        def listen(code, offset):
+            calls.append(code)
+
+        api.use_tool_id(3, "other tool")
+        self.addCleanup(api.free_tool_id, 3)
+        mask = api.events.INSTRUCTION
+        api.register_callback(3, mask, listen)
+        self.addCleanup(api.register_callback, 3, mask, None)
+        for func in (read_flag, update_flag):
+            api.set_local_events(3, func.__code__, mask)
+            self.addCleanup(api.set_local_events, 3, func.__code__, 0)
+        flag, = self.change_flags()
+        self.monitor.begin()
+        self.assertTrue(read_flag())
+        self.assertTrue(update_flag(False))
+        self.assertEqual(set(calls), {read_flag.__code__, update_flag.__code__})
+        self.assertIn("instruction events busy", self.state.limits)
+        self.assertFalse(self.monitor.reads)
+
+        self.monitor.active = False
+        for func in (read_flag, update_flag):
+            api.set_local_events(3, func.__code__, 0)
+        self.monitor.begin()
+        self.assertTrue(read_flag())
+        self.assertIn(flag, self.monitor.reads)
+        self.assertTrue(update_flag(True))
+        self.assertIn(flag, self.monitor.writes)
 
     def test_distinct_modules_with_equivalent_code_and_replaced_functions(self):
         self.monitor.install()

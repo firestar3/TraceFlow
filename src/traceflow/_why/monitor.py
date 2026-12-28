@@ -23,7 +23,7 @@ def _event(callback):
         # A callback exception would otherwise escape inside the user's code.
         try:
             if threading.get_ident() == self.thread:
-                return callback(self, sys._getframe(1), code, offset, *args)
+                return callback(self, sys._getframe(1), code, offset, args)
         except Exception:  # noqa: BLE001
             self.state.limits.add("monitoring event skipped")
 
@@ -45,10 +45,16 @@ class Monitor:
         self.receivers = {}
         self.class_names = {}
         self.unread = {}
+        self.planned_changes = None
+        self.planned_readers = {}
+        self.rearm = set()
         self.waiting_for = {}
+        self.last_offsets = {}
+        self.pending_names = None
         self.loads = defaultdict(set)
         self.pending_readers = defaultdict(set)
         self.stores = set()
+        self.blocked_writers = set()
         self.watching = set()
         self.reads = {}
         self.writes = {}
@@ -99,9 +105,15 @@ class Monitor:
         self.pending_readers.clear()
         self.loads.clear()
         self.stores.clear()
+        self.blocked_writers.clear()
         self.watching.clear()
         self.unread.clear()
+        self.planned_changes = None
+        self.planned_readers.clear()
+        self.rearm.clear()
         self.waiting_for.clear()
+        self.last_offsets.clear()
+        self.pending_names = None
 
     def _index(self):
         self._clear_targets()
@@ -110,6 +122,7 @@ class Monitor:
         self.get = env.__getitem__.__code__
         self._target(env.__setitem__.__code__, self.api.events.PY_RETURN)
         self._target(env.__delitem__.__code__, self.api.events.PY_RETURN)
+        peers = self._other_tools()
         for kind, prefix, space in self.state.spaces():
             if kind == "class":
                 cls_id = id(self.state.namespaces[prefix]())
@@ -144,7 +157,8 @@ class Monitor:
                     self.pending_readers[None].add(key)
                 if writes and key not in self.stores:
                     self.stores.add(key)
-                    self._instructions(key)
+                    if not self._instructions(key, peers):
+                        self.blocked_writers.add(key)
 
     def _readers(self, kind, name):
         if kind == "class":
@@ -160,11 +174,22 @@ class Monitor:
                     self.loads[kind, prefix + attr].add(key)
         return self.loads.get((kind, name), ())
 
-    def _instructions(self, key):
-        self._target(self.codes[key], self.targets.get(key, 0) | self.api.events.INSTRUCTION)
+    def _other_tools(self):
+        return [i for i in range(6) if i != self.tool and self.api.get_tool(i) is not None]
+
+    def _instructions(self, key, peers):
+        code = self.codes[key]
+        mask = self.api.events.INSTRUCTION
+        for tool in peers:
+            if (self.api.get_events(tool) | self.api.get_local_events(tool, code)) & mask:
+                self.state.limits.add("instruction events busy")
+                return False
+        self._target(code, self.targets.get(key, 0) | mask)
+        return key in self.targets
 
     def _unwatch(self, key):
         self._target(self.codes[key], self.targets[key] & ~self.api.events.INSTRUCTION)
+        self.watching.remove(key)
 
     def begin(self):
         self.phase = "setup"
@@ -175,11 +200,17 @@ class Monitor:
             return
         if self.state.revision != self.revision:
             self._index()
+        elif self.blocked_writers:
+            peers = self._other_tools()
+            for key in self.blocked_writers.copy():
+                if self._instructions(key, peers):
+                    self.blocked_writers.remove(key)
         self.thread = threading.get_ident()
-        self.unread.clear()
-        self.waiting_for.clear()
+        self.last_offsets.clear()
+        self.pending_names = None
         changed = self.state.changes
         if not changed and not self.watching and id(self.get) not in self.targets:
+            self.unread.clear()
             self.active = True
             return
         # A read cannot connect two tests until a change has survived teardown.
@@ -187,27 +218,43 @@ class Monitor:
         watch_env = bool(self.pending_env)
         if watch_env != bool(self.targets.get(id(self.get))):
             self._target(self.get, self.api.events.PY_START if watch_env else 0)
+        self._watch_readers(changed)
+        self.active = True
+
+    def _watch_readers(self, changed):
+        for key in self.rearm & self.watching:
+            self._unwatch(key)
+        if self.planned_changes == changed.keys():
+            to_enable = self.rearm
+        else:
+            to_enable = self._select_readers(changed)
+        self.unread = self.planned_readers.copy()
+        if to_enable:
+            peers = self._other_tools()
+            for key in to_enable:
+                if self._instructions(key, peers):
+                    self.watching.add(key)
+                else:
+                    self.planned_changes = None
+        self.rearm.clear()
+
+    def _select_readers(self, changed):
+        self.planned_readers.clear()
         watch = set()
         for resource in changed:
             if resource[0] in ("global", "class"):
                 readers = self._readers(*resource)
                 if readers:
                     watch.update(readers)
-                    self.unread[resource] = readers
+                    self.planned_readers[resource] = readers
         watch.difference_update(self.stores)
         for key in self.watching - watch:
             self._unwatch(key)
-        for key in watch - self.watching:
-            self._instructions(key)
-        self.watching = watch.intersection(self.targets)
-        self.active = True
+        self.planned_changes = set(changed)
+        return watch - self.watching
 
-    def _record(self, frame, key, read, reader=None):
-        if read and key not in self.state.changes:
-            return
-        if read and (key in self.reads or key in self.writes):
-            if reader is not None:
-                self._retire_if_done(reader)
+    def _record(self, frame, key, read):
+        if read and (key not in self.state.changes or key in self.reads or key in self.writes):
             return
         if len(self.reads) + len(self.writes) >= _MAX_EVENTS:
             self.state.limits.add("event limit")
@@ -221,11 +268,12 @@ class Monitor:
                 target = self.reads if read else self.writes
                 target[key] = info
                 self.unread.pop(key, None)
+                self.pending_names = None
                 return
             frame = frame.f_back
 
     @_event
-    def _env(self, frame, code, offset, *unused):
+    def _env(self, frame, code, offset, unused):
         args = frame.f_locals
         name = args.get("key")
         if type(name) is bytes:
@@ -244,7 +292,8 @@ class Monitor:
             self.pending_env.discard(name)
 
     @_event
-    def _memory(self, frame, code, offset, func, arg):
+    def _memory(self, frame, code, offset, args):
+        func, _ = args
         if func is tracemalloc.start or func is tracemalloc.stop:
             self._record(frame, _MEMORY, False)
         elif func is tracemalloc.is_tracing:
@@ -267,18 +316,36 @@ class Monitor:
             return ("class", prefix + "." + name)
         return None
 
-    def _retire_if_done(self, key):
-        if key not in self.watching or self.waiting_for.get(key) in self.unread:
-            return
+    def _reader_needed(self, key, frame):
+        if not self.unread:
+            return False
+        if self.waiting_for.get(key) in self.unread:
+            return True
         for change, readers in self.unread.items():
             if key in readers:
                 self.waiting_for[key] = change
-                return
-        self._unwatch(key)
-        self.watching.remove(key)
+                return True
+        module = dict.get(frame.f_globals, "__name__")
+        if type(module) is str:
+            prefix = module + "."
+            for name in self.codes[key].co_names:
+                resource = ("global", prefix + name)
+                if resource in self.unread:
+                    self.waiting_for[key] = resource
+                    return True
+        return False
+
+    def _name_pending(self, name):
+        if self.pending_names is None:
+            self.pending_names = {
+                binding[1].rpartition(".")[2] for binding in self.state.changes
+                if binding[0] in ("global", "class")
+                and binding not in self.reads and binding not in self.writes
+            }
+        return name in self.pending_names
 
     @_event
-    def _instruction(self, frame, code, offset):
+    def _instruction(self, frame, code, offset, unused):
         key = id(code)
         events = self.operations.get(key)
         if events is None:
@@ -288,19 +355,28 @@ class Monitor:
         if not event:
             return self.api.DISABLE
         read, name, receiver = event
-        if read and not self.unread:
+        if read and key in self.watching:
+            if self.unread and offset > self.last_offsets.get(key, -1):
+                self.last_offsets[key] = offset
+            elif not self._reader_needed(key, frame):
+                self._unwatch(key)
+                self.rearm.add(key)
+                return
+            elif not self._name_pending(name):
+                self.rearm.add(key)
+                return self.api.DISABLE
+        elif read and not self.unread:
             # A writer can still change the next test, even after every read is known.
-            self._retire_if_done(key)
             return
         if receiver is not None:
             resource = self._class_resource(frame, receiver, name, read)
             if resource is not None:
-                self._record(frame, resource, read, key)
+                self._record(frame, resource, read)
             return
         module = frame.f_globals.get("__name__")
         owner = sys.modules.get(module) if type(module) is str else None
         if type(owner) is ModuleType and vars(owner) is frame.f_globals:
-            self._record(frame, ("global", module + "." + name), read, key)
+            self._record(frame, ("global", module + "." + name), read)
 
     def close(self):
         self.active = False

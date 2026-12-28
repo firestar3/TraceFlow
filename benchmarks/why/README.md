@@ -156,5 +156,23 @@ settings 10,000 times. On CPython 3.12 or later, compare `repeated_global` and
 `repeated_class` across modes to see how much time Why adds when a second
 change remains unread. The fixture restores both prices after the module.
 
+To measure overlapping reads and conditional branches, run
+
+```bash
+python benchmarks/why/overhead.py --readers --rounds 12 --output readers.json
+```
+
+This mode defines 512 functions that read three adjacent prices each. A test
+changes 64 prices. The next tests call 64 of the functions once
+(`overlap_once`) or eight times each (`overlap_eight`). Two adjacent
+functions share two prices. The one-pass case measures how much work Why
+does when there are few opportunities to skip repeated calls.
+
+The `global_branch` and `class_branch` tests call the same helper 10,000
+times for a regular price, then request the alternate price once. Both
+prices changed earlier. Why needs to capture the late read even after it
+stops recording the regular price. Each round includes 44 tests per overlap
+case and 12 per branch case.
+
 Measure your suite as well. Small test timings vary with the host, plugin
 mix and project size.

@@ -167,6 +167,16 @@ Module filters do not turn off process state tracking.
   including work done by helpers and finalizers registered during setup.
   It leaves existing debugger and profiler hooks alone.
   If both available tool slots are busy, it continues with boundary comparisons.
+  If another tool already watches instructions in a function, Why reports
+  `instruction events busy` and skips instruction tracking for that function.
+  State comparisons still run. Why retries on later tests when the function
+  needs tracking.
+- **Repeated reads** keep the first observed location for each changed
+  setting in a test. For example, a pricing helper might read its regular
+  rate thousands of times before it reads a changed discount. Why can skip
+  repeated reads of the rate while still watching for the discount. Each
+  test starts with fresh read locations, even when the same settings remain
+  changed.
 - **Class attributes** can have source locations for direct access through a
   global class name such as `Settings.flag`, or through the first argument of
   a class method or `__new__`. If a subclass inherits the setting, Why looks

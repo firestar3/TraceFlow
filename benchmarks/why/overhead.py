@@ -17,6 +17,10 @@ COUNTS = {
     "python_calls": 72, "waiting": 36, "watched": 50, "changed": 50,
     "repeated_global": 12, "repeated_class": 12,
 }
+READER_COUNTS = {
+    "overlap_once": 44, "overlap_eight": 44,
+    "global_branch": 12, "class_branch": 12,
+}
 
 
 def price(item):
@@ -89,8 +93,8 @@ def test_repeated_class(changed_prices, repeat):
 
 
 class Timer:
-    def __init__(self):
-        self.times = {key: [] for key in COUNTS}
+    def __init__(self, counts):
+        self.times = {key: [] for key in counts}
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item):
@@ -102,8 +106,8 @@ class Timer:
 
 
 class Measure:
-    def __init__(self):
-        self.timer = Timer()
+    def __init__(self, counts):
+        self.timer = Timer(counts)
 
     def pytest_sessionstart(self, session):
         # Register last so the clock wraps every TraceFlow hook, including snapshots.
@@ -112,10 +116,12 @@ class Measure:
         assert hooks[-1].plugin is self.timer
 
 
-def measure(mode):
-    clock = Measure()
+def measure(mode, readers=False):
+    counts = READER_COUNTS if readers else COUNTS
+    clock = Measure(counts)
     root = Path(__file__).resolve().parent
-    args = ["-q", "-p", "no:cacheprovider", "--rootdir", str(root), "--confcutdir", str(root), __file__]
+    path = str(root / "reader_cases.py") if readers else __file__
+    args = ["-q", "-p", "no:cacheprovider", "--rootdir", str(root), "--confcutdir", str(root), path]
     if mode != "plain":
         args.extend(["-p", "traceflow.pytest_plugin"])
     if mode == "why":
@@ -125,7 +131,7 @@ def measure(mode):
         rc = pytest.main(args, plugins=[clock])
     timer = clock.timer
     os.environ.pop(KEY, None)
-    if rc or any(len(timer.times[kind]) != count for kind, count in COUNTS.items()):
+    if rc or any(len(timer.times[kind]) != count for kind, count in counts.items()):
         raise RuntimeError(out.getvalue())
     return {key: statistics.median(times) for key, times in timer.times.items()}
 
@@ -134,6 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", default=8, type=int)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--readers", action="store_true", help="Measure overlapping and conditional reads")
     args = parser.parse_args()
     os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     os.environ.pop("PYTEST_ADDOPTS", None)
@@ -141,10 +148,10 @@ def main():
     modes = ["plain", "installed", "why"]
     samples = {mode: [] for mode in modes}
     for mode in modes:
-        measure(mode)
+        measure(mode, args.readers)
     for _ in range(args.rounds):
         for mode in modes:
-            samples[mode].append(measure(mode))
+            samples[mode].append(measure(mode, args.readers))
         modes = modes[1:] + modes[:1]
     medians = {mode: {kind: round(statistics.median(x[kind] for x in rows), 4)
                       for kind in rows[0]} for mode, rows in samples.items()}
