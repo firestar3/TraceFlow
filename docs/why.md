@@ -42,6 +42,76 @@ python -m pytest --traceflow=why examples/shipping/promotion.py::test_with_clean
 
 Both tests should pass. Why leaves the first report in place.
 
+## Group related failures
+
+TraceFlow 2.1 can group one run as it finishes or read existing Why JSON
+from TraceFlow 2.0 and later. To try the unreleased version, install the
+checkout with `python -m pip install -e ".[pytest]"` in a virtual environment.
+
+In a disposable checkout with `TF_DEMO_PROMO` unset, add the
+[receipt test](../examples/shipping/receipt.py) to the shipping example.
+The first command runs the selection once and intentionally fails twice.
+The second restores the setting after the promotion test.
+
+```bash
+python -m pytest --traceflow=why --traceflow-triage examples/shipping/promotion.py::test_launch_day examples/shipping/checkout.py examples/shipping/receipt.py
+python -m pytest --traceflow=why --traceflow-triage examples/shipping/promotion.py::test_with_cleanup examples/shipping/checkout.py examples/shipping/receipt.py
+```
+
+Open the first run's `.traceflow/triage.html`. With local events, both
+failures read `TF_DEMO_PROMO` in `pricing.py`. Search for `launch_promo`
+to see the fixture that set it. Expand a test to see its failure location,
+first reads, earlier writes and any recording limits. The second run passes
+all three tests and writes no reports.
+
+To check the order, add `--traceflow-verify` to the first command
+[only if the tests are safe to repeat](#decide-whether-to-rerun).
+This also works with boundary comparisons on older Python versions.
+Each run writes a new pair of files, such as `triage-2.html` and
+`triage-2.json`. The grouped report never includes previous sessions.
+
+### Work from saved reports
+
+```bash
+traceflow triage
+traceflow triage run-a run-b --html groups.html
+traceflow triage run-a --json > groups.json
+traceflow triage run-b --markdown --limit 5
+```
+
+The CLI reads individual `why-*.json` files directly inside each directory
+or accepts specific file paths. It defaults to `.traceflow`, including
+older runs there. It never imports your project or executes a stored
+command. Use reports from the same project and pytest root. The same
+node ID in two projects produces the same short ID.
+
+- Reproduced pairs group by the earlier test. Reproduced sequences must
+  have the same tests in the same order. Observations group by the set of
+  earlier tests whose changes were read. Failures in isolation and
+  unconfirmed reports have separate lists.
+- A failing test counts once per group, even across retries. A shared write
+  appears only when the reports for that read agree on its location and
+  fixture. A shared read helps narrow the search. It cannot establish
+  which change caused a failure.
+- `--limit N` limits text and Markdown to N groups and N reports per group.
+  HTML and JSON include all groups. The `traceflow.triage/1` JSON has
+  `reports`, distinct `tests`, report counts by `verdicts` and `groups`.
+  Each group includes `earlier`, `reads` and individual `failures`.
+- `--fail-on-reproduced` returns 1 for a saved reproduced pair or sequence.
+  The CLI checks the saved control results for consistency. It cannot
+  authenticate a report. It returns 2 for input or output
+  errors and 0 otherwise. Choose a new HTML filename. Input is limited
+  to 2,048 reports and 64 MiB in total.
+
+### Parallel pytest workers
+
+With pytest-xdist, each worker observes only its own tests. Add
+`--traceflow-triage` to collect the completed workers' observations in
+one report on the controller. Search for a worker ID such as `gw0`.
+When the same test fails on two workers it counts as two reports for
+one failing test. A crashed worker can leave gaps. To verify a pair
+or shuffle the order, rerun with a single worker using `-n0`.
+
 ## Find a failing order
 
 Shuffle and bisect require TraceFlow 2.1 or later. To try them from this
@@ -137,6 +207,7 @@ for examples of how a larger budget affects the result.
 | --- | --- |
 | `--traceflow=why` | Off by default. Use instead of `failed` or `all` for order diagnostics. |
 | `--traceflow-dir DIR` | Write reports under `.traceflow` relative to the invocation directory. Existing files are preserved. |
+| `--traceflow-triage` | Add a grouped HTML and JSON report for failures in this session. Does not request replays. |
 | `--traceflow-env KEY` | Watch only this environment key. Repeat for several keys. By default all environment names except `PYTEST_CURRENT_TEST` are eligible. |
 | `--traceflow-module NAME` | Watch globals in a loaded module or package prefix. Repeat to add more. The default is project modules under pytest's root, excluding common virtual environments and TraceFlow itself. |
 | `--traceflow-verify` | Allow fresh pytest runs after the suite. Use one worker, with `-n0` if using xdist. |
@@ -186,6 +257,15 @@ Module filters do not turn off process state tracking.
   On CPython 3.12 and 3.13, Why may need to check the branch on every
   call while it waits for that first read. If this slows down a tight
   loop under coverage, run Why and coverage separately.
+- **Imported settings** can have source locations across modules. If
+  a fixture assigns `cfg.rate = 0` and another file reads `settings.rate`,
+  Why checks that the two names refer to the same tracked module. Include
+  the fixture, reader and settings modules when using module filters.
+  Direct access to `sys.path` and `sys.platform` can also have locations.
+  Why indexes global names at test boundaries. A local import, a chain
+  such as `app.settings.rate`, a dynamic lookup, an in-place update or a
+  name first bound to a module during the test can leave only a boundary
+  change. Coverage can also obscure a split attribute expression.
 - **Repeated reads** keep the first observed location for each changed
   setting in a test. For example, a pricing helper might read its regular
   rate thousands of times before it reads a changed discount. Why can skip
@@ -196,7 +276,9 @@ Module filters do not turn off process state tracking.
   Why keeps watching for writes, including during teardown. Each test
   starts with fresh read locations, even when the same settings remain
   changed. If two modules both define a setting called `rate`, reading one
-  still leaves the other available as evidence.
+  still leaves the other available as evidence. After all changed
+  environment keys have been read or overwritten, Why can stop observing
+  environment lookups for that test while still recording writes.
 - **Class attributes** can have source locations for direct access through a
   global class name such as `Settings.flag`, or through the first argument of
   a class method or `__new__`. If a subclass inherits the setting, Why looks
@@ -208,7 +290,9 @@ Module filters do not turn off process state tracking.
   report shows at most three earlier tests and 12 resources per test. Why
   prioritizes observed reads, then names on the failing path and recent changes.
   The name of a variable in a traceback is only a ranking hint. Reports list
-  recording limits that were reached. Up to 100 failures are queued per session.
+  recording limits that were reached. Up to 100 failures are queued per
+  session or per xdist worker. A grouped report shows a warning if the
+  session reaches this limit or loses a worker.
 - **Blind spots** include native code, changes before a module's first
   snapshot, dynamically generated functions outside the tracked namespaces,
   deep object graphs, mutations that leave the same cache size,

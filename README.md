@@ -13,8 +13,10 @@ You can still [compare performance between two runs](#catch-a-regression-before-
 [trace a script without editing it](#trace-your-own-project).
 The CLI and decorators use only the Python standard library.
 
-**New in 2.1** — [sampling and flame graphs](#find-a-hot-line),
-Speedscope timelines and a [search for hidden test dependencies](#find-a-test-order-dependency).
+**In the 2.1 checkout** you can [group failures by the earlier test they share](#group-failures),
+search for a failing sequence and [profile a slow line](#find-a-hot-line).
+To try these features before release, install the checkout in a virtual
+environment with `python -m pip install -e ".[pytest]"`.
 
 ## Find a test order dependency
 
@@ -65,6 +67,30 @@ To look for order problems, use `--traceflow=why --traceflow-shuffle=auto`
 and repeat the printed seed. Shuffling changes execution order. Only
 `--traceflow-verify` permits extra runs. Read the [replay limits](https://github.com/firestar3/TraceFlow/blob/main/docs/why.md)
 before using it with a real suite.
+
+## Group failures
+
+If one fixture breaks ten tests, start with the fixture. Run your usual
+selection with one extra flag.
+
+```bash
+python -m pytest --traceflow=why --traceflow-triage
+```
+
+Open `.traceflow/triage.html` to find shared settings, see where tests
+read them and inspect the earlier writes. The report separates reproduced
+orders from observed reads. It covers just this run and adds no replays.
+The individual Why reports are still there.
+
+Already have Why JSON files? Group a directory of reports from the same
+project without running pytest.
+
+```bash
+traceflow triage .traceflow --html groups.html
+```
+
+[Try two failures caused by one promotion fixture](docs/why.md#group-related-failures)
+or [add a group summary to CI](docs/ci.md#investigate-a-test-order-failure).
 
 ## Find a hot line
 

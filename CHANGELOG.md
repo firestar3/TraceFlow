@@ -2,67 +2,63 @@
 
 ## 2.1.0 · Unreleased
 
-Find the slow line in a long-running script with
-`traceflow --profile --demo --html profile.html`. For a test that fails
-only in the full suite, use `--traceflow=why --traceflow-verify --traceflow-bisect`
-to search earlier tests. Only enable verification where tests are safe to repeat.
+### Investigate pytest failures
 
-- `traceflow --profile` samples Python stacks and reports hot lines, callers and
-  worker threads. Use `traceflow.profiling.Profiler` to measure a block.
-- `--speedscope FILE` exports exact call events or sampled stacks. The
-  existing exact call JSON format is unchanged.
+- Add `--traceflow-triage` to `--traceflow=why` for one searchable HTML
+  and JSON summary. It groups related failures, shows shared reads and
+  writes, and collects observations from completed pytest-xdist workers.
+  `traceflow triage` also groups saved Why reports offline.
+- Try a repeatable order with `--traceflow-shuffle=auto`. When tests are
+  safe to repeat, `--traceflow-verify --traceflow-bisect` searches for a
+  sequence that reproduces the failure. Verification preserves the
+  pytest-randomly seed and rejects incomplete or conflicting results.
+- On CPython 3.12 and later, Why can trace a setting through an imported
+  module alias, a class or a subclass. It follows fixture setup, helper
+  calls and finalizers. Reports can show direct access to `sys.path` and
+  `sys.platform`.
+- Why distinguishes more integer and container changes. It follows
+  replaced modules and classes, discards stale write locations, and
+  preserves the source of a successful deletion when cleanup retries it.
+- Why reuses stable snapshots and shares the work of finding readers.
+  It can stop watching repeated reads while still recording later writes,
+  including when a different setting remains unread.
+- Why can recover conditional reads under coverage on CPython 3.12 through
+  3.14, including after coverage restarts or a generator resumes. It skips
+  functions whose instruction events another tool already owns and reports
+  the limit. Boundary comparisons continue on all supported versions.
+
+### Profile and compare runs
+
+- `traceflow --profile` samples Python stacks. The offline flame graph
+  shows hot lines, callers and worker threads. Use
+  `traceflow.profiling.Profiler` to measure a block.
+- `--speedscope FILE` exports exact calls or sampled stacks. The existing
+  exact call JSON format is unchanged.
 - `traceflow diff` compares sampled self time and time share, including
-  per-function millisecond budgets. Count budgets still require exact traces.
-- Why can try a repeatable test order with `--traceflow-shuffle=auto`.
-  With `--traceflow-verify --traceflow-bisect` it searches for a reproducing
-  sequence, including changes outside its state tracking. Verification
-  preserves pytest-randomly's seed when the plugin is active.
-- Scripts can consume their argument list and receive literal `--` arguments.
-  TraceFlow preserves custom exit messages and flags interrupted recordings
-  so they cannot pass a regression check.
-- Exact tracing distinguishes handled generator exceptions from failures
-  and releases its hook after the call limit and the last open call.
-- Decorated calls respect existing debugger hooks. Background tasks can keep
-  printing after the decorated parent returns.
-- Decorators reuse signature information for calls with positional and
-  keyword arguments. Captured output is assembled once per line.
+  per-function millisecond budgets. Count budgets still require exact
+  traces. Interrupted recordings cannot pass a regression check.
 - Profile collection handles concurrent starts and stops. Reports use less
-  temporary memory, and timing budgets are independent of the application's
-  decimal precision.
-- Why distinguishes more changes to integers and containers, and keeps
-  collecting from existing modules when it reaches the code limit.
-- Why follows replaced classes and modules, reuses unchanged snapshots and
-  records source lines for functions imported during earlier tests.
-  Incomplete or conflicting replay results cannot confirm a test order.
-- Argument masking follows wrapped parameters and hides custom mappings
-  assigned to `**kwargs` during variable tracing. Exceptions retain their
-  original type even when a custom formatter fails.
-- Trace output falls back to ASCII on streams that cannot encode the call tree.
-- Broken stdout and logger writes warn without skipping watched code or
-  replacing its exception. Buffered traces keep nested calls together on
-  stdout and in files. Consecutive lines from one file exporter share a handle.
-- Why follows fixture setup and cleanup, including helpers shared by several
-  fixtures. It can distinguish reads from functions that share compiled code
-  but use different module globals.
-- On CPython 3.12 and later, Why can show where a test changed a class setting
-  and where a later test read it, including through a subclass. Why can stop
-  monitoring a read-only function once it has observed all the changed
-  settings that function can read, even if other settings remain unread.
-- Why reuses the list of functions to watch across tests with the same
-  changed settings. It can skip repeated reads on one branch while waiting
-  for a setting on another. If another tool already watches instructions
-  in a function, Why leaves those events to that tool and reports the limit.
-- On CPython 3.12 through 3.14, Why can show where a conditional
-  expression first read a changed global, even if coverage started in an
-  earlier test. Why also tracks the first read after coverage restarts,
-  including inside a generator or coroutine that resumes in a later test.
-- Why can skip repeated reads in a busy helper while still recording a
-  later write. It reuses the list of environment variables to watch when
-  the same settings stay changed across tests.
-- `watch` accepts partials and callable instances without a `__name__`, including
-  async callables. Variable tracking ignores non-string keys in `locals()`.
-- Source builds use Flit Core to declare the MIT license in package metadata
-  while retaining Python 3.7 support. Runtime dependencies are unchanged.
+  temporary memory. Timing budgets work independently of decimal precision.
+
+### Trace scripts and decorated calls
+
+- Scripts can consume their argument list and receive literal `--` arguments.
+  TraceFlow preserves custom exit messages, distinguishes handled generator
+  exceptions from failures and releases its hook after the last open call
+  once it reaches the call limit.
+- `watch` accepts partials and callable instances without `__name__`, including
+  async callables. Decorators reuse signature information and respect debugger
+  hooks. Background tasks can print after the decorated parent returns.
+- Masking follows wrapped parameters and covers custom mappings assigned to
+  `**kwargs`. Variable tracking ignores non-string keys in `locals()`.
+  Exceptions retain their type even when a custom formatter fails.
+- Output falls back to ASCII where necessary. Broken streams and loggers
+  warn without skipping calls or replacing exceptions. Buffered traces
+  keep nested calls together and reuse a file handle for consecutive lines.
+  Report creation preserves existing files and cleans up incomplete pairs
+  when the filesystem allows it.
+- Source builds declare the MIT license with Flit Core. Python 3.7 support
+  and runtime dependencies are unchanged.
 
 ## 2.0.0 · December 25, 2026
 

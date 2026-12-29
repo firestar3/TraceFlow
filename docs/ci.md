@@ -25,7 +25,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install . "traceflow-py[pytest]==2.1.0"
-      - run: python -m pytest --traceflow=why --traceflow-github --traceflow-dir why-reports
+      - run: python -m pytest --traceflow=why --traceflow-github --traceflow-triage --traceflow-dir why-reports
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
@@ -33,12 +33,28 @@ jobs:
           path: |
             why-reports/why-*.html
             why-reports/why-*.json
+            why-reports/triage*.html
+            why-reports/triage*.json
           if-no-files-found: ignore
           retention-days: 5
 ```
 
-Install your project's test dependencies as usual. Only enable
-`--traceflow-verify` when the runner and test data are disposable and tests
+The example targets 2.1.0. Until release, install the local wheel with
+the pytest extra or run `python -m pip install -e ".[pytest]"` from a
+TraceFlow checkout. Install your project's test dependencies as usual.
+
+The grouped report covers just the failing session. For a short Markdown
+summary of several saved reports, use a fresh directory for each job.
+Run the following step before uploading artifacts. It reads only the
+individual Why JSON files, without running pytest again.
+
+```yaml
+      - name: Group test order evidence
+        if: failure() && hashFiles('why-reports/why-*.json') != ''
+        run: traceflow triage why-reports --markdown --limit 5 >> "$GITHUB_STEP_SUMMARY"
+```
+
+Only enable `--traceflow-verify` when the runner and test data are disposable and tests
 are safe to repeat. Start with `--traceflow-max-replays 3 --traceflow-timeout 30`
 to cap the extra work. Use a single worker. See the
 [Why guide](why.md) for evidence levels and limitations.
