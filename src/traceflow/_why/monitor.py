@@ -16,6 +16,7 @@ _MEMORY = ("process", "tracemalloc")
 _MAX_EVENTS = 256
 _MAX_CODES = 4096
 _REPEATS_BEFORE_DISABLE = 2
+_WRITER_REPEATS_BEFORE_DISABLE = 64
 
 
 def _event(callback):
@@ -47,6 +48,7 @@ class Monitor:
         self.operations = {}
         self.line_plans = {}
         self.pending_paths = {}
+        self.skipped_edge = None
         self.covered_calls = set()
         self.running_codes = None
         self.direct_lines = set()
@@ -58,6 +60,9 @@ class Monitor:
         self.reader_names = {}
         self.rearm = set()
         self.repeat_counts = {}
+        self.repeat_writer = None
+        self.repeat_offsets = set()
+        self.repeats_left = 0
         self.last_offsets = {}
         self.loads = defaultdict(set)
         self.pending_readers = defaultdict(set)
@@ -124,6 +129,7 @@ class Monitor:
         self.targets.clear()
         self.codes.clear()
         self.operations.clear()
+        self.skipped_edge = None
         self.line_plans.clear()
         self.pending_paths.clear()
         self.covered_calls.clear()
@@ -143,6 +149,8 @@ class Monitor:
         self.reader_names.clear()
         self.rearm.clear()
         self.repeat_counts.clear()
+        self.repeat_writer = None
+        self.repeat_offsets.clear()
         self.last_offsets.clear()
 
     def _index(self):
@@ -306,6 +314,7 @@ class Monitor:
         self.thread = threading.get_ident()
         if self.pending_paths or self.covered_calls:
             self._reset_coverage()
+        self.repeat_writer = None
         self.last_offsets.clear()
         changed = self.state.changes
         if not changed and self.planned_changes == changed.keys() and not self.pending_writers:
@@ -500,6 +509,12 @@ class Monitor:
         try:
             if threading.get_ident() != self.thread:
                 return
+            if code is self.repeat_writer and offset in self.repeat_offsets:
+                if self.repeats_left:
+                    self.repeats_left -= 1
+                    return
+                self.pending_writers.add(id(code))
+                return self.api.DISABLE
             key = id(code)
             events = self.operations.get(key)
             if events is None:
@@ -534,6 +549,12 @@ class Monitor:
             if read and prior is None and name not in self.unread:
                 # A writer can still change the next test, even after every read is known.
                 if name in self.planned_readers:
+                    if code is self.repeat_writer:
+                        self.repeat_offsets.add(offset)
+                    elif key in self.stores and not self.line_plans:
+                        self.repeat_writer = code
+                        self.repeat_offsets = {offset}
+                        self.repeats_left = _WRITER_REPEATS_BEFORE_DISABLE
                     return
                 self.paused_loads[name].add(key)
                 return self.api.DISABLE
@@ -563,12 +584,16 @@ class Monitor:
         if not self.active:
             return
         try:
+            skip = self.skipped_edge
+            if skip and skip[0] is code and skip[1] == offset and skip[2] == destination and not self.pending_paths:
+                return
+            if threading.get_ident() != self.thread:
+                return
             key = id(code)
             plan = self.line_plans[key]
             path = plan.destinations.get(destination)
             if not path and offset in plan.paired_branches and key not in self.pending_paths:
-                return
-            if threading.get_ident() != self.thread:
+                self.skipped_edge = code, offset, destination
                 return
             if key in self.pending_paths:
                 self._confirm(sys._getframe(1), key, offset)

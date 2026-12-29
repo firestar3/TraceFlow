@@ -108,6 +108,21 @@ def update_flag(reset):
     return value
 
 
+def update_pair(reset):
+    previous = Settings.flag, Settings.regular
+    if reset:
+        Settings.flag = False
+    return previous
+
+
+def adjusted_charge(express):
+    return (
+        (2 if not express
+         else SURCHARGE)
+        or 3
+    )
+
+
 class Config:
     rootpath = Path.cwd()
     invocation_params = type("Params", (), {"dir": Path.cwd()})
@@ -420,6 +435,30 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(set(self.monitor.writes), {flag})
         self.assertTrue(choose_flag(True))
         self.assertEqual(set(self.monitor.reads), {flag, backup})
+
+    def test_busy_writer_keeps_late_writes_and_restarts_reads_each_test(self):
+        flag, regular = self.change_flags("regular")
+        writer = id(update_pair.__code__)
+        for calls, phase in ((4, "setup"), (160, "call"), (160, "teardown")):
+            self.monitor.begin()
+            self.monitor.phase = phase
+            for _ in range(calls):
+                self.assertEqual(update_pair(False), (True, True))
+            self.assertEqual(set(self.monitor.reads), {flag, regular})
+            self.assertEqual({r["phase"] for r in self.monitor.reads.values()}, {phase})
+            self.assertFalse(self.monitor.writes)
+            if not self.monitor.line_plans:
+                self.assertEqual(writer in self.monitor.pending_writers, calls == 160)
+            self.monitor.active = False
+        self.monitor.begin()
+        for _ in range(160):
+            self.assertEqual(update_pair(False), (True, True))
+        self.monitor.phase = "teardown"
+        self.assertEqual(update_pair(True), (True, True))
+        self.assertFalse(Settings.flag)
+        self.assertEqual(set(self.monitor.writes), {flag})
+        self.assertEqual(self.monitor.writes[flag]["phase"], "teardown")
+        self.assertFalse(self.state.limits)
 
     def test_repeated_writes_do_not_hide_the_same_flag_on_another_class(self):
         flag = self.track_flag()
@@ -754,6 +793,21 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(self.monitor.reads["global", __name__ + ".SURCHARGE"]["site"]["line"], first + 4)
         self.assertEqual(lines.count(first + 2), 1)
         self.assertEqual(lines.count(first + 4), 1)
+
+    def test_partially_covered_condition_can_take_the_other_path_later(self):
+        lines = self.track_prices_with_coverage(adjusted_charge, warm_up=lambda: adjusted_charge(False))
+        surcharge = ("global", __name__ + ".SURCHARGE")
+        line = adjusted_charge.__code__.co_firstlineno + 3
+        for _ in range(2):
+            self.monitor.begin()
+            for _ in range(128):
+                self.assertEqual(adjusted_charge(False), 2)
+            self.assertFalse(self.monitor.reads)
+            self.assertEqual(adjusted_charge(True), 20)
+            self.assertEqual(self.monitor.reads[surcharge]["site"]["line"], line)
+            self.monitor.active = False
+        self.assertEqual(lines.count(line), 1)
+        self.assertFalse(self.state.limits)
 
     def test_coverage_interruption_does_not_count_an_unexecuted_read(self):
         line = extra_charge.__code__.co_firstlineno + 3
