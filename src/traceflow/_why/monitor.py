@@ -72,6 +72,7 @@ class Monitor:
         self.watching = set()
         self.reads = {}
         self.writes = {}
+        self.planned_env = set()
         self.pending_env = set()
 
     def install(self):
@@ -145,6 +146,7 @@ class Monitor:
         self.watching.clear()
         self.unread.clear()
         self.planned_changes = None
+        self.planned_env.clear()
         self.planned_readers.clear()
         self.reader_names.clear()
         self.rearm.clear()
@@ -246,8 +248,6 @@ class Monitor:
                 self.direct_lines.add(key)
                 return events.INSTRUCTION | events.LINE
             self.line_plans[key] = plan
-        if entering and (plan.destinations or plan.fallthrough or plan.mask & events.PY_YIELD):
-            self.covered_calls.add(key)
         return events.INSTRUCTION | plan.mask
 
     def _shared_events(self, key, peers, entering):
@@ -312,31 +312,31 @@ class Monitor:
         if self.state.revision != self.revision:
             self._index()
         self.thread = threading.get_ident()
-        if self.pending_paths or self.covered_calls:
+        if self.covered_calls:
             self._reset_coverage()
-        self.repeat_writer = None
-        self.last_offsets.clear()
         changed = self.state.changes
-        if not changed and self.planned_changes == changed.keys() and not self.pending_writers:
+        if (not changed and self.planned_changes is not None
+                and not self.planned_changes and not self.pending_writers):
             self.active = True
             return
+        self.repeat_writer = None
+        self.last_offsets.clear()
         # A read cannot connect two tests until a change has survived teardown.
-        self.pending_env = {k[1] for k in changed if k[0] == "env"}
-        watch_env = bool(self.pending_env)
-        if watch_env != bool(self.targets.get(id(self.get))):
-            self._target(self.get, self.api.events.PY_START if watch_env else 0)
         self._watch_readers(changed)
         self.active = True
 
     def _reset_coverage(self):
         """Forget interrupted paths and check for newly attached listeners on the next call."""
-        for key in self.pending_paths:
-            self._retry(key, self.read_events)
         self.pending_paths.clear()
         for key in self.covered_calls:
             current = self.targets.get(key, 0)
-            if current & self.read_events and not self._already_running(key):
-                self._target(self.codes[key], (current & ~self.read_events) | self.api.events.PY_START)
+            if not current & self.read_events:
+                continue
+            code = self.codes[key]
+            if code.co_flags & _SUSPENDABLE or self._already_running(key):
+                self._retry(key, self.read_events)
+            else:
+                self._target(code, (current & ~self.read_events) | self.api.events.PY_START)
         self.covered_calls.clear()
 
     def _watch_readers(self, changed):
@@ -345,6 +345,9 @@ class Monitor:
         else:
             to_enable = self._select_readers(changed)
             to_enable.update(self.rearm & self.watching)
+        self.pending_env = self.planned_env.copy()
+        if bool(self.pending_env) != (id(self.get) in self.targets):
+            self._target(self.get, self.api.events.PY_START if self.pending_env else 0)
         self.unread = self.planned_readers.copy()
         if to_enable or self.pending_writers:
             peers = self._other_tools()
@@ -358,15 +361,21 @@ class Monitor:
                     if key in self.watching:
                         self._unwatch(key)
                     self.planned_changes = None
-        self.repeat_counts = dict.fromkeys(self.rearm, _REPEATS_BEFORE_DISABLE)
-        self.rearm.clear()
+        if self.rearm:
+            self.repeat_counts = dict.fromkeys(self.rearm, _REPEATS_BEFORE_DISABLE)
+            self.rearm.clear()
+        else:
+            self.repeat_counts.clear()
 
     def _select_readers(self, changed):
+        self.planned_env.clear()
         self.planned_readers.clear()
         self.reader_names.clear()
         watch = set()
         for resource in changed:
-            if resource[0] in ("global", "class"):
+            if resource[0] == "env":
+                self.planned_env.add(resource[1])
+            elif resource[0] in ("global", "class"):
                 readers = self._readers(*resource)
                 name = resource[1].rpartition(".")[2]
                 self.planned_readers.setdefault(name, {})[resource] = readers
@@ -442,7 +451,9 @@ class Monitor:
 
     @_event
     def _return(self, frame, code, offset, args):
-        if id(code) in self.line_plans:
+        key = id(code)
+        if key in self.line_plans:
+            self.covered_calls.add(key)
             if self.unread:
                 self._instruction(code, offset, frame)
             return self.api.DISABLE
@@ -551,7 +562,7 @@ class Monitor:
                 if name in self.planned_readers:
                     if code is self.repeat_writer:
                         self.repeat_offsets.add(offset)
-                    elif key in self.stores and not self.line_plans:
+                    elif key in self.stores and key not in self.line_plans:
                         self.repeat_writer = code
                         self.repeat_offsets = {offset}
                         self.repeats_left = _WRITER_REPEATS_BEFORE_DISABLE
@@ -606,10 +617,11 @@ class Monitor:
 
     def _arm(self, code, frame, path):
         """Restore the next instruction or exit as a witness without retaining the caller."""
+        key = id(code)
+        self.covered_calls.add(key)
         start, _, reads = path
         if not self.unread or not any(op.offset >= start and op.argval in self.unread for op in reads):
             return
-        key = id(code)
         self.pending_paths[key] = id(frame), path
         self._retry(key, self.confirm_events)
 
@@ -646,6 +658,7 @@ class Monitor:
             read, name = event[:2]
             if not read or name in self.unread:
                 return
+            self.covered_calls.add(key)
         return self.api.DISABLE
 
     def close(self):

@@ -53,8 +53,25 @@ def selected_charge(express, regular):
     )
 
 
-def charge_items(express):
-    yield (
+def charge_items(items):
+    for express in items:
+        yield (
+            express
+            and SURCHARGE
+        )
+
+
+def surcharge():
+    return (
+        SURCHARGE
+    )
+
+
+def update_charge(express, value=None):
+    global SURCHARGE
+    if value is not None:
+        SURCHARGE = value
+    return (
         express
         and SURCHARGE
     )
@@ -282,6 +299,28 @@ class MonitoringTests(unittest.TestCase):
                 self.assertEqual(os.environ[key], "kept")
             self.assertIn("monitoring event skipped", self.state.limits)
 
+    def test_environment_reads_retry_after_a_limit_and_restart_each_test(self):
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+        first = ("env", "TF_FIRST_RATE")
+        second = ("env", "TF_SECOND_RATE")
+        with patch.dict(os.environ, {first[1]: "10", second[1]: "20"}):
+            self.state.changes[first] = object()
+            with patch("traceflow._why.monitor._MAX_CODES", len(self.monitor.targets)):
+                self.monitor.begin()
+                self.assertEqual(os.environ[first[1]], "10")
+                self.assertFalse(self.monitor.reads)
+                self.monitor.active = False
+            self.assertIn("code limit", self.state.limits)
+            for key in (first, first, second):
+                self.state.changes = {key: object()}
+                self.monitor.begin()
+                self.assertEqual(os.environ[first[1]], "10")
+                self.assertEqual(os.environ[second[1]], "20")
+                self.assertEqual(set(self.monitor.reads), {key})
+                self.monitor.active = False
+
     def test_code_limit_does_not_stop_recording_when_a_global_is_restored(self):
         self.monitor.install()
         if self.monitor.tool is None:
@@ -447,7 +486,7 @@ class MonitoringTests(unittest.TestCase):
             self.assertEqual(set(self.monitor.reads), {flag, regular})
             self.assertEqual({r["phase"] for r in self.monitor.reads.values()}, {phase})
             self.assertFalse(self.monitor.writes)
-            if not self.monitor.line_plans:
+            if writer not in self.monitor.line_plans:
                 self.assertEqual(writer in self.monitor.pending_writers, calls == 160)
             self.monitor.active = False
         self.monitor.begin()
@@ -714,7 +753,7 @@ class MonitoringTests(unittest.TestCase):
             expected = {("global", m.__name__ + ".FAILURE") for m in (first, second)}
             self.assertEqual(set(self.monitor.reads), expected)
 
-    def track_prices_with_coverage(self, func, on_line=None, warm_up=None):
+    def track_prices_with_coverage(self, *functions, on_line=None, warm_up=None):
         api = sys.monitoring
         if any(api.get_tool(i) is not None for i in (3, 4)):
             self.skipTest("requires two free monitoring slots")
@@ -730,8 +769,9 @@ class MonitoringTests(unittest.TestCase):
         self.addCleanup(api.free_tool_id, 3)
         api.register_callback(3, api.events.LINE, cover)
         self.addCleanup(api.register_callback, 3, api.events.LINE, None)
-        api.set_local_events(3, func.__code__, api.events.LINE)
-        self.addCleanup(api.set_local_events, 3, func.__code__, 0)
+        for func in functions:
+            api.set_local_events(3, func.__code__, api.events.LINE)
+            self.addCleanup(api.set_local_events, 3, func.__code__, 0)
         if warm_up:
             warm_up()
         self.monitor.install()
@@ -741,6 +781,57 @@ class MonitoringTests(unittest.TestCase):
         self.state.advance(RecordedTest("prices", {}), {})
         self.monitor.begin()
         return lines
+
+    def restart_coverage(self, func):
+        api = sys.monitoring
+        self.monitor.active = False
+        api.set_local_events(3, func.__code__, 0)
+        api.set_local_events(3, func.__code__, api.events.LINE)
+        self.monitor.begin()
+
+    def test_multiline_return_after_coverage_restarts(self):
+        lines = self.track_prices_with_coverage(surcharge)
+        key = ("global", __name__ + ".SURCHARGE")
+        line = surcharge.__code__.co_firstlineno + 2
+        for attempt in range(2):
+            if attempt:
+                self.restart_coverage(surcharge)
+            self.assertEqual(surcharge(), 20)
+            self.assertIn(key, self.monitor.reads)
+            self.assertEqual(self.monitor.reads[key]["site"]["line"], line)
+        self.assertEqual(lines.count(line), 2)
+
+    def test_coverage_restarts_after_another_reader_ran_first(self):
+        self.track_prices_with_coverage(extra_charge)
+        key = ("global", __name__ + ".SURCHARGE")
+        self.assertEqual(price(True), 30)
+        self.assertEqual(extra_charge(True), 20)
+        self.assertEqual(self.monitor.reads[key]["site"]["line"], price.__code__.co_firstlineno + 2)
+        self.restart_coverage(extra_charge)
+        self.assertEqual(extra_charge(True), 20)
+        self.assertIn(key, self.monitor.reads)
+        self.assertEqual(self.monitor.reads[key]["site"]["line"], extra_charge.__code__.co_firstlineno + 3)
+
+    def test_coverage_restart_keeps_the_first_read_and_teardown_write(self):
+        self.track_prices_with_coverage(update_charge, surcharge)
+        key = ("global", __name__ + ".SURCHARGE")
+        code = update_charge.__code__
+        first = code.co_firstlineno
+        self.assertEqual(surcharge(), 20)
+        for _ in range(100):
+            self.assertEqual(update_charge(True), 20)
+        if id(code) not in self.monitor.line_plans:
+            self.assertIn(id(code), self.monitor.pending_writers)
+        self.restart_coverage(update_charge)
+        self.assertEqual(update_charge(True), 20)
+        self.assertIn(key, self.monitor.reads)
+        self.assertEqual(self.monitor.reads[key]["site"]["line"], first + 6)
+        self.monitor.phase = "teardown"
+        self.assertFalse(update_charge(False, 5))
+        self.assertEqual(self.monitor.writes[key]["site"]["line"], first + 3)
+        self.assertEqual(self.monitor.writes[key]["phase"], "teardown")
+        self.assertEqual(self.monitor.reads[key]["phase"], "setup")
+        self.assertFalse(self.state.limits)
 
     def test_line_coverage_keeps_the_first_read_on_a_late_branch(self):
         lines = self.track_prices_with_coverage(price)
@@ -828,12 +919,21 @@ class MonitoringTests(unittest.TestCase):
         self.assertFalse(self.state.limits)
 
     def test_generator_only_records_the_branch_that_reaches_yield(self):
-        self.track_prices_with_coverage(charge_items)
-        self.assertEqual(list(charge_items(False)), [False])
-        self.assertFalse(self.monitor.reads)
-        self.assertEqual(list(charge_items(True)), [20])
-        site = self.monitor.reads["global", __name__ + ".SURCHARGE"]["site"]
-        self.assertEqual(site["line"], charge_items.__code__.co_firstlineno + 3)
+        lines = self.track_prices_with_coverage(charge_items)
+        charges = charge_items([False, True, False, True])
+        self.addCleanup(charges.close)
+        line = charge_items.__code__.co_firstlineno + 4
+        key = ("global", __name__ + ".SURCHARGE")
+        for attempt in range(2):
+            if attempt:
+                self.restart_coverage(charge_items)
+            self.assertIs(next(charges), False)
+            self.assertFalse(self.monitor.reads)
+            self.assertEqual(next(charges), 20)
+            self.assertIn(key, self.monitor.reads)
+            self.assertEqual(self.monitor.reads[key]["site"]["line"], line)
+        self.assertEqual(lines.count(line), 2)
+        self.assertFalse(self.state.limits)
 
     def test_first_of_two_reads_survives_selective_line_coverage(self):
         first = repeated_rate.__code__.co_firstlineno + 2
