@@ -8,6 +8,8 @@ _CACHE = bytes([dis.opmap.get("CACHE", 0)])
 _GLOBAL_ATTR = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["LOAD_ATTR"]])
 _GLOBAL_SET = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["STORE_ATTR"]])
 _GLOBAL_DEL = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["DELETE_ATTR"]])
+_GLOBAL_ACCESS = {"LOAD_GLOBAL": True, "STORE_GLOBAL": False, "DELETE_GLOBAL": None}
+_ATTR_ACCESS = {"LOAD_ATTR": True, "STORE_ATTR": False, "DELETE_ATTR": None}
 
 
 def _known_module(owner, modules):
@@ -198,13 +200,13 @@ def operations(code, argument, filename, plan=None):
         line_offset = op.positions.lineno
         if line_offset is not None:
             line_offset -= first_line
-        if op.opname in ("LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL"):
-            events[op.offset] = op.opname == "LOAD_GLOBAL", op.argval, None, prior, filename, line_offset
-        elif op.opname in ("LOAD_ATTR", "STORE_ATTR", "DELETE_ATTR") and previous is not None:
+        if op.opname in _GLOBAL_ACCESS:
+            events[op.offset] = _GLOBAL_ACCESS[op.opname], op.argval, None, prior, filename, line_offset
+        elif op.opname in _ATTR_ACCESS and previous is not None:
             # At a jump target the receiver could have come from a different branch.
             receiver = None if op.is_jump_target else _receiver(previous, argument)
             if receiver:
-                events[op.offset] = op.opname == "LOAD_ATTR", op.argval, receiver, prior, filename, line_offset
+                events[op.offset] = _ATTR_ACCESS[op.opname], op.argval, receiver, prior, filename, line_offset
         if prior is not None and op.offset not in events:
             events[op.offset] = True, None, None, prior, filename, line_offset
         previous = op

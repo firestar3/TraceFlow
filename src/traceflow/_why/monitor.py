@@ -22,6 +22,11 @@ _WRITER_REPEATS_BEFORE_DISABLE = 64
 _ENV_REPEATS_BEFORE_DISABLE = 8
 
 
+def _has_binding(space, name):
+    """Check a delete target before execution without invoking user-defined key equality."""
+    return any(type(key) is str and key == name for key in space)
+
+
 def _event(callback):
     @wraps(callback)
     def capture(self, code, offset, *args):
@@ -336,6 +341,7 @@ class Monitor:
         self.planned_readers.clear()
         self.reader_names.clear()
         watch = set()
+        shared = {}
         for resource in changed:
             if resource[0] == "env":
                 self.planned_env.add(resource[1])
@@ -343,12 +349,18 @@ class Monitor:
                 readers = self.index.readers(*resource)
                 name = resource[1].rpartition(".")[2]
                 self.planned_readers.setdefault(name, {})[resource] = readers
-                watch.update(readers)
+                direct, attributes = readers
+                if direct:
+                    watch.update(direct)
+                if attributes:
+                    shared[id(attributes)] = attributes
                 for key in self.paused_loads.pop(name, ()):
                     if key in self.stores:
                         self.pending_writers.add(key)
                     else:
                         self.rearm.add(key)
+        for readers in shared.values():
+            watch.update(readers)
         watch.difference_update(self.stores)
         for key in self.watching - watch:
             self._unwatch(key)
@@ -449,6 +461,8 @@ class Monitor:
             return self._class_resource(owner, name, read)
         if type(owner) is not ModuleType or source != "global":
             return None
+        if read is None and not _has_binding(vars(owner), name):
+            return None
         if owner is sys:
             return _SYS_SETTINGS.get(name)
         module = vars(owner).get("__name__")
@@ -466,6 +480,8 @@ class Monitor:
                     break
             else:
                 return None
+        elif read is None and not _has_binding(vars(cls), name):
+            return None
         prefix = self.index.class_names.get(id(cls))
         if prefix is not None and self.state.namespaces[prefix]() is cls:
             return ("class", prefix + "." + name)
@@ -484,8 +500,8 @@ class Monitor:
             bindings = self.unread.get(name)
             if not bindings:
                 continue
-            for readers in bindings.values():
-                if key in readers:
+            for direct, attributes in bindings.values():
+                if key in attributes or key in direct:
                     return True
             if frame is None:
                 frame = sys._getframe(2)
@@ -572,6 +588,8 @@ class Monitor:
                             key = ("global", module + "." + binding)
                             self._record(frame, key, True, previous, binding, filename)
                 if receiver is None and name is not None:
+                    if read is None and not _has_binding(frame.f_globals, name):
+                        return
                     self._record(frame, ("global", module + "." + name), read, line, name, filename)
         if receiver is not None and (not read or name in self.unread):
             resource = self._attribute_resource(frame, receiver, name, read)

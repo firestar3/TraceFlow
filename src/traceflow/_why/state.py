@@ -197,6 +197,7 @@ class Change:
     kind: str
     action: str
     write: dict
+    owner: object
 
 
 class State:
@@ -216,11 +217,13 @@ class State:
 
     def discover(self):
         self.module_names = tuple(name for name in sys.modules.copy() if type(name) is str)
+        exact = set(self.prefixes)
+        submodules = tuple(prefix + "." for prefix in exact)
         for name in self.module_names:
             if name in self.module_classes:
                 continue
-            if self.prefixes:
-                if not any(name == p or name.startswith(p + ".") for p in self.prefixes):
+            if exact:
+                if name not in exact and not name.startswith(submodules):
                     continue
             elif name == "traceflow" or name.startswith("traceflow."):
                 continue
@@ -337,7 +340,22 @@ class State:
                             return "mock"
         return key[0]
 
+    def _reassign_changes(self, test):
+        """A new owner can have exactly the same value as the one it replaced."""
+        recorded = False
+        for key, change in self.changes.items():
+            if key[0] not in ("global", "class"):
+                continue
+            owner = self.namespaces.get(key[1].rpartition(".")[0])
+            if owner is not change.owner:
+                change.owner = owner
+                change.test = test
+                change.write = {}
+                recorded = True
+        return recorded
+
     def advance(self, test, writes):
+        revision = self.revision
         written_namespaces = {
             key: self.namespaces.get(key[1].rpartition(".")[0])
             for key in writes if key[0] in ("global", "class")
@@ -354,7 +372,7 @@ class State:
             for prefix in (name, *self.module_classes[name]):
                 if prefix in now:
                     self.initial[prefix] = self.last[prefix] = now[prefix]
-        if now == self.last:
+        if now == self.last and self.revision == revision:
             return False
         recorded = False
         for prefix, key, before, after in _differences(self.last, now):
@@ -366,11 +384,14 @@ class State:
                 continue
             action = "added" if before is _MISSING else "removed" if after is _MISSING else "changed"
             site = writes.get(key, {})
-            if key in written_namespaces and written_namespaces[key] is not self.namespaces.get(prefix):
+            owner = self.namespaces.get(prefix)
+            if key in written_namespaces and written_namespaces[key] is not owner:
                 site = {}
-            self.changes[key] = Change(test, key, self._kind(key, after), action, site)
+            self.changes[key] = Change(test, key, self._kind(key, after), action, site, owner)
             recorded = True
         self.last = now
+        if self.revision != revision:
+            recorded = self._reassign_changes(test) or recorded
         return recorded
 
     def candidates(self, reads, failed, names=()):

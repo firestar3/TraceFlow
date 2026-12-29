@@ -67,13 +67,11 @@ class AccessIndex:
         return self.loads.get((kind, name), ())
 
     def readers(self, kind, name):
+        """Separate direct global readers from readers shared by attribute name."""
         scope, _, attr = name.rpartition(".")
         if kind == "class":
-            return self._lookup("class", None, attr)
+            return (), self._lookup("class", None, attr)
         imported = self._lookup("module", None, attr)
         if kind == "process":
-            return imported
-        direct = self._lookup("global", scope, name)
-        if direct and imported:
-            return direct | imported
-        return direct or imported
+            return (), imported
+        return self._lookup("global", scope, name), imported

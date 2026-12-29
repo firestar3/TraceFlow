@@ -10,7 +10,7 @@ from functools import lru_cache
 class Sources:
     def __init__(self, root):
         self.root = os.path.join(os.path.normcase(os.path.abspath(str(root))), "")
-        self.relative = lru_cache(maxsize=1024)(self._relative)
+        self.relative = lru_cache(maxsize=4096)(self._relative)
 
     def _relative(self, filename):
         if not filename or filename.startswith("<"):

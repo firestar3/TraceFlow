@@ -24,6 +24,11 @@ def discard():
     del cfg.RATE
 
 
+def discard_alias():
+    global cfg
+    del cfg
+
+
 def platform():
     return runtime.platform
 
@@ -64,7 +69,7 @@ class ModuleAccessTests(unittest.TestCase):
         registry = patch.dict(sys.modules, modules)
         registry.start()
         self.addCleanup(registry.stop)
-        for func in (update, quote, discard, platform, set_platform, choose, read, write):
+        for func in (update, quote, discard, discard_alias, platform, set_platform, choose, read, write):
             bound = FunctionType(func.__code__, vars(self.client), argdefs=func.__defaults__)
             setattr(self.client, func.__name__, bound)
         self.state = State(Sources(Path(__file__).parent), ["shop"])
@@ -128,6 +133,79 @@ class ModuleAccessTests(unittest.TestCase):
         self.assertEqual(set(self.monitor.writes), {east})
         self.assertEqual(self.client.quote(), 4)
         self.assertNotIn(east, self.monitor.reads)
+
+    def test_failed_cleanup_keeps_the_fixture_that_removed_the_binding(self):
+        setup = {"name": "sale", "scope": "function"}
+        cleanup = {"name": "cleanup", "scope": "function"}
+        targets = (
+            (self.client.discard, AttributeError, ("global", "shop.east.RATE")),
+            (self.client.discard_alias, NameError, ("global", "shop.checkout.cfg")),
+        )
+        for remove, error, key in targets:
+            self.monitor.phase, self.monitor.fixture = "setup", setup
+            remove()
+            self.assertIn(key, self.monitor.writes)
+            self.monitor.phase, self.monitor.fixture = "teardown", cleanup
+            with self.assertRaises(error):
+                remove()
+        self.next_test()
+        for _, _, key in targets:
+            change = self.state.changes[key]
+            self.assertEqual(change.action, "removed")
+            self.assertEqual(change.write["fixture"], setup)
+            self.assertEqual(change.write["phase"], "setup")
+        with self.assertRaises(NameError):
+            self.client.discard_alias()
+        self.assertFalse(self.monitor.writes)
+        self.assertFalse(self.state.limits)
+
+    def test_delete_of_inherited_attribute_does_not_replace_the_shadow_removal(self):
+        calls = []
+
+        class Descriptor:
+            def __get__(self, instance, owner):
+                calls.append(owner)
+                return 7
+
+        class Base:
+            RATE = Descriptor()
+
+        settings = type("Settings", (Base,), {"__module__": self.east.__name__, "RATE": 3})
+        self.east.Settings = self.client.cfg = settings
+        self.next_test()
+        key = ("class", "shop.east.Settings.RATE")
+        self.client.discard()
+        self.assertNotIn("RATE", vars(settings))
+        self.monitor.phase = "teardown"
+        with self.assertRaises(AttributeError):
+            self.client.discard()
+        self.assertEqual(self.monitor.writes[key]["phase"], "setup")
+        self.assertFalse(calls)
+        self.assertFalse(self.state.limits)
+
+    def test_missing_delete_never_probes_module_getattr_or_custom_key_equality(self):
+        calls = []
+
+        class Key:
+            def __hash__(self):
+                return hash("RATE")
+
+            def __eq__(self, other):
+                calls.append(other)
+                return False
+
+        del self.east.RATE
+        self.east.__getattr__ = lambda name: calls.append(name)
+        vars(self.east)[Key()] = None
+        with self.assertRaises(AttributeError):
+            del self.east.RATE
+        expected = calls.copy()
+        calls.clear()
+        with self.assertRaises(AttributeError):
+            self.client.discard()
+        self.assertEqual(calls, expected)
+        self.assertFalse(self.monitor.writes)
+        self.assertFalse(self.state.limits)
 
     def test_replaced_module_and_lookalike_are_not_the_tracked_owner(self):
         self.client.update(2)
