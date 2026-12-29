@@ -28,10 +28,14 @@ def suggestion(change):
     return "Use monkeypatch.setattr for a binding. For a mutable registry, restore its contents in fixture teardown."
 
 
+def render_page(name, payload):
+    template = pkgutil.get_data("traceflow._why", name).decode("utf-8")
+    return template.replace("{{data}}", payload.replace("<", r"\u003c"))
+
+
 def save(directory, report):
-    template = pkgutil.get_data("traceflow._why", "report.html").decode("utf-8")
     payload = json.dumps(report, indent=2, allow_nan=False)
-    page = template.replace("{{data}}", payload.replace("<", r"\u003c"))
+    page = render_page("report.html", payload)
     name = "why-" + report["test"]["id"]
     return write_pair(directory, name, page, payload + "\n")
 

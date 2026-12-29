@@ -66,6 +66,10 @@ def pytest_addoption(parser):
         help="With why, add GitHub Actions annotations and a job summary",
     )
     group.addoption(
+        "--traceflow-triage", action="store_true",
+        help="With why, group this run's failures in a single offline HTML and JSON report",
+    )
+    group.addoption(
         "--traceflow-module", action="append", metavar="NAME", default=[],
         help="With why, limit global state tracking to this module or package (repeatable)",
     )
@@ -78,7 +82,7 @@ def pytest_addoption(parser):
 def pytest_configure(config):
     mode = config.getoption("traceflow")
     shuffle = config.getoption("traceflow_shuffle") is not None
-    why_options = ("verify", "bisect", "github", "module", "env", "max_replays", "timeout")
+    why_options = ("verify", "bisect", "github", "triage", "module", "env", "max_replays", "timeout")
     if mode != "why" and (shuffle or any(config.getoption("traceflow_" + key) for key in why_options)):
         raise pytest.UsageError("TraceFlow order diagnostics require --traceflow=why")
     if mode:

@@ -18,6 +18,13 @@ def _create(path, streams, rollback):
     return stream
 
 
+def write_new(path, content):
+    with ExitStack() as rollback:
+        with ExitStack() as streams:
+            _create(path, streams, rollback).write(content)
+        rollback.pop_all()
+
+
 def write_pair(directory, name, html, payload):
     directory.mkdir(parents=True, exist_ok=True)
     for number in itertools.count(1):

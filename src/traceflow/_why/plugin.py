@@ -36,6 +36,7 @@ class Why:
         self.monitor = None
         self.current = None
         self.pending = []
+        self.triage = [] if config.getoption("traceflow_triage") else None
         self.messages = []
         self.errors = set()
         self.count = 0
@@ -153,7 +154,7 @@ class Why:
             return
         self.current.public["outcome"] = "failed"
         if len(self.pending) >= _MAX_FAILURES:
-            self.errors.add("100 failure report limit")
+            self.errors.add(f"{_MAX_FAILURES} failure report limit")
             return
         with self._diagnostic("failure capture"):
             self.current.identify(item, self.sources)
@@ -185,6 +186,8 @@ class Why:
         }
         if self.seed is not None:
             report["shuffle_seed"] = self.seed
+        if self.triage is not None and hasattr(self.config, "workerinput"):
+            report["worker"] = printable(self.config.workerinput["workerid"])
         if self.replay_options:
             report["randomly_seed"] = self.config.getoption("randomly_seed")
         prefix = None
@@ -196,6 +199,18 @@ class Why:
             if len(prefix) != len(self.history):
                 report["limits"].append("non-passing or repeated target tests excluded")
         self.pending.append((self.current, suspects, report, prefix))
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node, error):
+        if self.triage is None:
+            return
+        if error:
+            self.errors.add("missing worker reports")
+            return
+        with self._diagnostic("worker reports"):
+            batch = node.workeroutput["traceflow_triage"]
+            self.triage.extend(batch["reports"])
+            self.errors.update(batch["warnings"])
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session, exitstatus):
@@ -210,6 +225,22 @@ class Why:
             if self.github:
                 with self._diagnostic("GitHub output"):
                     self.messages.append(github(report, self.summary))
+        if self.triage is not None:
+            with self._diagnostic("grouped report"):
+                self._finish_triage()
+
+    def _finish_triage(self):
+        if self.pending:
+            from .triage import parse_report
+
+            self.triage.extend(parse_report(report) for _, _, report, _ in self.pending)
+        if hasattr(self.config, "workeroutput"):
+            self.config.workeroutput["traceflow_triage"] = {"reports": self.triage, "warnings": sorted(self.errors)}
+        elif self.triage:
+            from .triage import save_triage
+
+            page = save_triage(self.directory, self.triage, self.errors)
+            self.messages.append(f"TraceFlow · failure groups for this run · {page}")
 
     def pytest_terminal_summary(self, terminalreporter):
         for message in self.messages:

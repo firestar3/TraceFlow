@@ -28,7 +28,8 @@ def _parse(argv):
         prog="traceflow", allow_abbrev=False,
         description="Trace a Python script or sample its stacks. Try traceflow --demo or traceflow --profile --demo.",
         epilog="Put TraceFlow options before the script. The script runs with your permissions. "
-               "Compare two JSON reports with traceflow diff BEFORE AFTER. See traceflow diff --help.",
+               "Compare runs with traceflow diff BEFORE AFTER. "
+               "Group saved pytest failures with traceflow triage [DIRECTORY].",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--demo", action="store_true", help="trace the built-in checkout example")
@@ -226,6 +227,9 @@ def main(argv=None):
     if argv[:1] == ["diff"]:
         from ._diff_cli import main as diff
         return diff(argv[1:])
+    if argv[:1] == ["triage"]:
+        from ._why.triage_cli import main as triage
+        return triage(argv[1:])
     opts, script, recording = _parse(argv)
     output = _profile_output if opts.profile else _output
     old_argv, old_path = sys.argv, sys.path

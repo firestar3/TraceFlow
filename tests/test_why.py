@@ -1,5 +1,6 @@
 """End-to-end pytest projects. Replays use the same Python as the original test."""
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -48,6 +49,80 @@ class WhyTests(unittest.TestCase):
 
     def reports(self):
         return [json.loads(p.read_text(encoding="utf-8")) for p in self.directory.glob("*.json")]
+
+    def test_triage_uses_only_this_run_and_keeps_the_individual_reports(self):
+        self.write("""\
+            import os
+            def test_seed():
+                os.environ["TRACEFLOW_TEST_FLAG"] = "private-value"
+            def test_first():
+                assert not os.getenv("TRACEFLOW_TEST_FLAG")
+            def test_second():
+                assert not os.getenv("TRACEFLOW_TEST_FLAG")
+        """)
+        self.directory.mkdir()
+        old = self.directory / "why-old.json"
+        old.write_text("unrelated", encoding="utf-8")
+        for name in ("triage", "triage-2"):
+            output = self.run_tests("--traceflow-triage")
+            self.assertIn("failure groups for this run", output)
+            page = self.directory / (name + ".html")
+            payload = page.with_suffix(".json").read_text(encoding="utf-8")
+            self.assertIn(payload.strip(), page.read_text(encoding="utf-8"))
+            self.assertNotIn("private-value", payload)
+            data = json.loads(payload)
+            self.assertEqual((data["tests"], data["reports"]), (2, 2))
+            group, = data["groups"]
+            if hasattr(sys, "monitoring"):
+                self.assertEqual(group["verdict"], "observed")
+                self.assertEqual(group["reads"][0]["tests"], 2)
+            else:
+                self.assertEqual(group["verdict"], "unconfirmed")
+        self.assertEqual(old.read_text(encoding="utf-8"), "unrelated")
+        self.assertEqual(len(list(self.directory.glob("why-*.html"))), 4)
+
+    def test_triage_requires_why_and_stays_quiet_on_success(self):
+        self.write("def test_clean(): pass\n")
+        self.assertIn("require --traceflow=why", self.run_tests("--traceflow-triage", mode=False, status=4))
+        self.run_tests("--traceflow-triage", status=0)
+        self.assertFalse(self.directory.exists())
+
+    def test_triage_discloses_a_session_limit_in_the_saved_report(self):
+        self.write("""\
+            def test_one():
+                assert False
+            def test_two():
+                assert False
+        """)
+        self.write("""\
+            def pytest_sessionstart():
+                from traceflow._why import plugin
+                plugin._MAX_FAILURES = 1
+        """, "conftest.py")
+        output = self.run_tests("--traceflow-triage")
+        self.assertIn("2 failed", output)
+        data = json.loads((self.directory / "triage.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["reports"], 1)
+        self.assertIn("1 failure report limit", data["warnings"])
+
+    @unittest.skipUnless(importlib.util.find_spec("xdist"), "requires pytest-xdist")
+    def test_triage_collects_both_workers_without_double_counting_a_test(self):
+        self.write("""\
+            import os
+            def test_seed():
+                os.environ["TRACEFLOW_TEST_FLAG"] = "private-value"
+            def test_price():
+                assert not os.getenv("TRACEFLOW_TEST_FLAG")
+        """)
+        output = self.run_tests("--traceflow-triage", "-p", "xdist.plugin", "-n2", "--dist=each")
+        self.assertEqual(output.count("failure groups for this run"), 1, output)
+        page, = self.directory.glob("triage*.html")
+        data = json.loads(page.with_suffix(".json").read_text(encoding="utf-8"))
+        self.assertEqual((data["tests"], data["reports"]), (1, 2))
+        group, = data["groups"]
+        self.assertEqual([f["worker"] for f in group["failures"]], ["gw0", "gw1"])
+        self.assertEqual(len(list(self.directory.glob("why-*.json"))), 2)
+        self.assertNotIn("private-value", page.read_text(encoding="utf-8"))
 
     def test_fixture_cross_file_verified_and_github_summary(self):
         self.write("""

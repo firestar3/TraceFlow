@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>TraceFlow · Failure groups</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --paper:#f7f8fa; --card:#fff; --ink:#162331; --muted:#4d5e6f; --line:#d2dce4;
+  --accent:#3049ab; --wash:#e9eeff; --control:#738395; --ok:#006450; --warn:#884019;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+}
+@media (prefers-color-scheme:dark) {
+  :root {
+    --paper:#111820; --card:#19232f; --ink:#e7eef8; --muted:#b4c3d2; --line:#405266;
+    --accent:#b4c7ff; --wash:#243760; --control:#8195ab; --ok:#81e4c6; --warn:#ffb286;
+  }
+}
+* {box-sizing:border-box}
+[hidden] {display:none!important}
+body {
+  margin:0 auto; max-width:1376px; padding:0 clamp(16px,3vw,42px) 36px;
+  background:var(--paper); color:var(--ink); font:15px/1.5 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+}
+h1,h2,h3,p,ol {margin:0}
+header,footer,.row,#toolbar,.choice div {display:flex; align-items:center; gap:12px}
+header,footer,.row,.choice div {justify-content:space-between}
+header,footer,.row,#toolbar {flex-wrap:wrap}
+header {border-bottom:1px solid var(--line); padding:17px 0; margin-bottom:26px}
+header strong {font-size:20px; letter-spacing:-.045em}
+header strong span {font-weight:450; color:var(--muted)}
+h1 {font-size:clamp(26px,3vw,36px); line-height:1.15; letter-spacing:-.04em}
+h2 {font-size:clamp(20px,2vw,26px); letter-spacing:-.03em; line-height:1.25}
+h3 {font-size:17px; letter-spacing:-.015em}
+code,.mono {font:14px/1.5 var(--mono)}
+.small,footer,.muted,label {font-size:14px; color:var(--muted)}
+#counts {margin-top:8px}
+#warnings {margin-top:10px; color:var(--warn)}
+#toolbar {align-items:end; margin:20px 0}
+label {display:grid; gap:5px}
+label:first-child {flex:1 1 280px}
+label:nth-child(2) {flex:0 1 235px}
+button,select,input {
+  border-radius:6px; color:var(--ink); font:16px/1.4 system-ui,sans-serif; min-width:0;
+  padding:9px 12px; background:var(--card); border:1px solid var(--control); min-height:44px;
+}
+input,select {width:100%}
+input::placeholder {color:var(--muted); opacity:1}
+button,select,summary {cursor:pointer}
+button:disabled {cursor:default; color:var(--muted); border-color:var(--line)}
+:focus-visible {outline:3px solid var(--accent); outline-offset:2px}
+button:hover:enabled,summary:hover {color:var(--accent)}
+main {
+  display:grid; grid-template-columns:clamp(285px,30%,398px) minmax(0,1fr);
+  border:1px solid var(--line); border-radius:10px; background:var(--card);
+}
+aside {min-width:0; border-right:1px solid var(--line)}
+#matches {padding:15px 18px; border-bottom:1px solid var(--line)}
+#groups {max-height:70vh; overflow-y:auto}
+#compact {display:none}
+.choice {
+  display:block; width:100%; text-align:left; border:none; border-bottom:1px solid var(--line);
+  border-radius:0; padding:14px 18px; font-size:15px; overflow-wrap:anywhere;
+}
+.choice:focus-visible {outline-offset:-4px}
+.choice[aria-pressed=true] {background:var(--wash); box-shadow:inset 4px 0 var(--accent)}
+.choice strong {display:block; margin:6px 0 3px; font-weight:630}
+.choice code {display:block; font-size:13px; color:var(--muted)}
+.verdict {color:var(--warn); font-size:14px; font-weight:650}
+.reproduced {color:var(--ok)}
+article {min-width:0; padding:clamp(16px,2.5vw,32px)}
+#heading {margin:6px 0 12px}
+#earlier {padding-left:1.7em; margin-bottom:15px}
+#earlier.single {padding-left:0; list-style:none; color:var(--muted)}
+#earlier li {padding:3px 0}
+#earlier li::marker {font:14px var(--mono); color:var(--muted)}
+#meaning {max-width:77ch; color:var(--muted)}
+#reads {margin-top:20px; border-left:3px solid var(--accent); padding-left:14px}
+#reads p {margin-top:4px}
+#reads span {color:var(--muted); font-size:14px}
+#reads .source {display:block; padding-bottom:6px}
+#reads details {margin-top:6px; border:0}
+#reads summary {padding:4px 0; color:var(--accent)}
+#reads li {margin:6px 0}
+#results {margin:28px 0 10px}
+details {border-top:1px solid var(--line)}
+summary {padding:15px 0; color:var(--ink)}
+#failures > details > summary {display:grid; grid-template-columns:19px 1fr}
+#failures > details > summary::before {
+  content:""; align-self:start; margin:7px 0 0 3px; width:0; border:5px solid transparent;
+  border-right:0; border-left:7px solid var(--muted);
+}
+#failures > details[open] > summary::before {transform:rotate(90deg)}
+summary code {font-weight:600}
+summary .muted {grid-column:2; margin-top:4px}
+.details {margin:0 0 20px 19px}
+.details > p {margin:8px 0}
+table {width:100%; table-layout:fixed; border-spacing:0; text-align:left; margin:12px 0}
+th,td {padding:9px; border-bottom:1px solid var(--line); vertical-align:top}
+th {font-size:14px; background:var(--paper); font-weight:600}
+th:first-child {width:41%}
+td code {font-size:13px}
+td span {display:block; font-size:13px; color:var(--muted); margin-top:3px}
+.details details {border:none}
+.details summary {padding:4px 0; color:var(--accent); font-size:14px}
+#empty {padding:25px; border:1px solid var(--line); background:var(--card)}
+footer {margin-top:20px}
+@media (max-width:940px) {
+  main {grid-template-columns:minmax(0,1fr)}
+  aside {border:0; border-bottom:1px solid var(--line)}
+  #groups {display:none}
+  #matches {padding:12px 16px 0; border:none}
+  #compact {display:block; width:calc(100% - 32px); margin:6px 16px 16px}
+}
+@media (max-width:600px) {
+  header {gap:4px; margin-bottom:20px}
+  #toolbar {gap:8px}
+  label:nth-child(2) {flex:1 1 165px}
+  .details {margin-left:0}
+  table,tbody {display:block}
+  thead {position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%)}
+  tr {display:block; padding:8px 0; border-top:1px solid var(--line)}
+  td {display:grid; grid-template-columns:85px 1fr; padding:4px 0; border:0}
+  td:before {content:attr(data-label); color:var(--muted); font-size:14px}
+  td span {grid-column:2}
+}
+</style>
+</head>
+<body>
+<header><strong>TraceFlow <span>/ Why</span></strong><span class="muted">Local pytest report</span></header>
+<h1>Failure groups</h1>
+<p id="counts"></p>
+<p id="warnings" hidden></p>
+<noscript>Enable JavaScript to filter the groups, or use traceflow triage in a terminal.</noscript>
+<div id="toolbar">
+  <label>Search groups<input id="query" type="search" placeholder="Test, file, fixture or setting" autocomplete="off" spellcheck="false"></label>
+  <label>Evidence<select id="filter"><option value="">All verdicts</option></select></label>
+  <button id="reset" type="button">Reset</button>
+</div>
+<p id="empty" hidden>No groups match these filters. Clear the search or choose another verdict.</p>
+<main>
+  <aside aria-label="Failure groups">
+    <div class="muted" id="matches" role="status"></div>
+    <select id="compact" aria-label="Select a group"></select>
+    <div id="groups" role="group" aria-label="Select a group"></div>
+  </aside>
+  <article aria-labelledby="heading">
+    <div class="row"><div id="verdict" class="verdict"></div><div class="muted" id="size"></div></div>
+    <h2 id="heading" aria-live="polite"></h2>
+    <ol id="earlier"></ol>
+    <p id="meaning"></p>
+    <div id="reads"></div>
+    <h3 id="results">Failing tests</h3>
+    <div id="failures"></div>
+  </article>
+</main>
+<footer><span>Evidence counts reports. A test can appear in multiple groups.</span><span>Review names and paths before sharing.</span></footer>
+<script type="application/json" id="data">{{data}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("data").textContent);
+const title = name => name.charAt(0).toUpperCase() + name.slice(1);
+const count = (n,noun) => n + " " + noun + (n === 1 ? "" : "s");
+const locationOf = site => site ? site.file + ":" + site.line : "Site unavailable";
+const isReplay = g => g.verdict === "order reproduced" || g.verdict === "sequence reproduced";
+const meaning = {
+  "order reproduced":"Each failing test passed alone and in reverse order. It failed at the same site after this earlier test. Check what that test leaves behind.",
+  "sequence reproduced":"The tests below failed after this sequence and passed when run first. Some steps in the sequence may be unnecessary.",
+  "observed":"The failing tests read settings changed by these earlier tests. A read alone cannot establish which change caused the failure.",
+  "fails alone":"These failures also occurred with each test running on its own. Start with the failure locations.",
+  "unconfirmed":"No order was confirmed. Inspect the individual reports for clues and any limits on recording or replay."
+};
+const el = (tag,text,cls) => {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  if (cls) element.className = cls;
+  return element;
+};
+const put = (id,text) => { $(id).textContent = text; };
+function label(g) {
+  if (g.verdict === "fails alone") return "Also fails in isolation";
+  if (g.verdict === "unconfirmed") return "No confirmed order";
+  if (g.verdict === "sequence reproduced") return count(g.earlier.length,"earlier test") + " in order";
+  if (g.earlier.length > 1) return count(g.earlier.length,"earlier test") + " changed shared state";
+  return g.earlier[0].name.split("::").pop();
+}
+function context(g) {
+  if (!g.earlier.length) return "";
+  if (g.earlier.length === 1 && g.verdict !== "sequence reproduced") {
+    return g.earlier[0].name.split("::").slice(0,-1).join("::");
+  }
+  const separator = g.verdict === "sequence reproduced" ? " → " : ", ";
+  const start = g.earlier.slice(0,3).map(t => t.name.split("::").pop()).join(separator);
+  return start + (g.earlier.length > 3 ? " …" : "");
+}
+function cell(row,label,primary,secondary) {
+  const td = el("td");
+  td.dataset.label = label;
+  td.append(el("code",primary));
+  if (secondary) td.append(el("span",secondary));
+  row.append(td);
+}
+function eventCell(row,label,event,fallback) {
+  if (!event) return cell(row,label,fallback);
+  const fixture = event.fixture;
+  const text = title(event.phase) + (fixture ? " · " + fixture.name + " (" + fixture.scope + " fixture)" : "");
+  cell(row,label,locationOf(event.site),text);
+}
+function evidence(changes,showSource) {
+  const table = el("table");
+  const tr = table.createTHead().insertRow();
+  for (const name of ["Setting","Last write","First read"]) tr.append(el("th",name));
+  const body = table.createTBody();
+  for (const change of changes) {
+    const row = body.insertRow();
+    const info = change.kind + " · " + change.action + (showSource ? " · " + change.earlier.name : "");
+    cell(row,"Setting",change.name,info);
+    eventCell(row,"Last write",change.write,"Boundary only");
+    eventCell(row,"First read",change.read,"Not observed");
+  }
+  return table;
+}
+function detailBody(f,g) {
+  const body = el("div",undefined,"details");
+  const meta = [f.capture === "boundaries" ? "Test boundaries only" : "Local events and test boundaries","ID " + f.test.id];
+  if (f.shuffle_seed !== undefined) meta.push("--traceflow-shuffle=" + f.shuffle_seed);
+  if (f.randomly_seed !== undefined) meta.push("--randomly-seed=" + f.randomly_seed);
+  body.append(el("p",meta.join(" · "),"muted"));
+  if (f.limits.length) body.append(el("p","Recording limits · " + f.limits.join(", ")));
+  const reads = f.changes.filter(c => c.read);
+  const other = f.changes.filter(c => !c.read);
+  if (reads.length) body.append(evidence(reads,g.earlier.length !== 1));
+  if (other.length) {
+    const more = el("details");
+    more.open = !reads.length || !!query.value.trim();
+    more.append(el("summary",count(other.length,"change") + " without a recorded read"),evidence(other,true));
+    body.append(more);
+  }
+  if (!f.changes.length) body.append(el("p","No candidate state changes in this report.","muted"));
+  return body;
+}
+function report(f,g) {
+  const detail = el("details");
+  const summary = el("summary");
+  const meta = [f.exception,f.phase,locationOf(f.site),f.worker].filter(Boolean);
+  summary.append(el("code",f.test.name),el("span",meta.join(" · "),"muted"));
+  detail.append(summary);
+  detail.addEventListener("toggle",() => {
+    if (detail.open && detail.children.length === 1) detail.append(detailBody(f,g));
+  });
+  return detail;
+}
+function show(g) {
+  put("verdict",title(g.verdict));
+  $("verdict").classList.toggle("reproduced",isReplay(g));
+  put("size",count(g.tests,"failing test") + " · " + count(g.failures.length,"report"));
+  put("heading",label(g));
+  const earlier = $("earlier");
+  const single = g.earlier.length === 1 && g.verdict !== "sequence reproduced";
+  earlier.classList.toggle("single",single);
+  earlier.replaceChildren();
+  for (const test of g.earlier) {
+    const text = single ? test.name.split("::").slice(0,-1).join("::") : test.name;
+    if (!text) continue;
+    const li = el("li");
+    li.append(el("code",text));
+    earlier.append(li);
+  }
+  earlier.hidden = !earlier.childElementCount;
+  put("meaning",meaning[g.verdict]);
+  const reads = $("reads");
+  reads.replaceChildren();
+  const shared = g.reads.filter(r => r.tests > 1);
+  reads.hidden = !shared.length;
+  if (shared.length) {
+    reads.append(el("h3","Settings read by multiple tests"));
+    for (const r of shared) {
+      const p = el("p");
+      p.append(el("code",r.name),el("span"," · " + r.tests + " of " + g.tests + " tests"));
+      const details = [];
+      if (g.earlier.length !== 1) details.push(r.earlier.name);
+      if (r.write) {
+        details.push("Write at " + locationOf(r.write.site),r.write.phase);
+        if (r.write.fixture) details.push(r.write.fixture.name + " fixture");
+      }
+      if (details.length) p.append(el("span",details.join(" · "),"source"));
+      reads.append(p);
+    }
+    const help = el("details");
+    const list = el("ul");
+    for (const tip of new Set(shared.map(r => r.suggestion))) list.append(el("li",tip));
+    help.append(el("summary","Cleanup ideas to check"),list);
+    reads.append(help);
+  }
+  showFailures(g);
+}
+function showFailures(g) {
+  const term = query.value.trim().toLowerCase();
+  const all = !term || groupText.get(g).includes(term);
+  const matches = all ? g.failures : g.failures.filter(f => failureText.get(f).includes(term));
+  put("results",matches.length === g.failures.length ? "Failing tests" :
+    "Matching reports · " + matches.length + " of " + g.failures.length);
+  const failures = $("failures");
+  failures.replaceChildren();
+  for (const f of matches) failures.append(report(f,g));
+  failures.firstElementChild.open = true;
+}
+function searchText(f) {
+  const parts = [f.test.name,f.test.id,locationOf(f.site),f.exception,f.phase,f.worker];
+  for (const c of f.changes) {
+    parts.push(c.name,c.earlier.name,c.earlier.id);
+    for (const event of [c.read,c.write]) {
+      if (event) parts.push(locationOf(event.site),event.fixture && event.fixture.name);
+    }
+  }
+  return parts.join(" ").toLowerCase();
+}
+const buttons = new Map();
+let selected;
+function select(g) {
+  if (selected) buttons.get(selected).setAttribute("aria-pressed","false");
+  selected = g;
+  if (g) {
+    buttons.get(g).setAttribute("aria-pressed","true");
+    $("compact").value = String(data.groups.indexOf(g));
+    show(g);
+  }
+}
+function choice(g) {
+  const button = el("button",undefined,"choice");
+  button.type = "button";
+  button.setAttribute("aria-pressed","false");
+  const row = el("div");
+  const status = el("span",title(g.verdict),"verdict");
+  status.classList.toggle("reproduced",isReplay(g));
+  row.append(status,el("span",count(g.tests,"test"),"small"));
+  button.append(row,el("strong",label(g)));
+  if (context(g)) button.append(el("code",context(g)));
+  button.onclick = () => select(g);
+  buttons.set(g,button);
+  $("groups").append(button);
+}
+const query = $("query"), filter = $("filter");
+const groupText = new Map(), failureText = new Map();
+for (const g of data.groups) {
+  groupText.set(g,g.earlier.map(t => t.name + " " + t.id).join(" ").toLowerCase());
+  for (const f of g.failures) failureText.set(f,searchText(f));
+}
+function update() {
+  const term = query.value.trim().toLowerCase();
+  const compact = $("compact");
+  compact.replaceChildren();
+  const matches = data.groups.filter((g,i) => {
+    const match = (!filter.value || g.verdict === filter.value) &&
+      (!term || groupText.get(g).includes(term) || g.failures.some(f => failureText.get(f).includes(term)));
+    buttons.get(g).hidden = !match;
+    if (match) {
+      const text = [label(g),count(g.tests,"test"),title(g.verdict),context(g)].filter(Boolean).join(" · ");
+      compact.add(new Option((i+1) + ". " + text,String(i)));
+    }
+    return match;
+  });
+  $("reset").disabled = !query.value && !filter.value;
+  $("empty").hidden = !!matches.length;
+  document.querySelector("main").hidden = !matches.length;
+  put("matches",count(matches.length,"group") + " shown");
+  if (!matches.includes(selected)) select(matches[0]);
+  else {
+    compact.value = String(data.groups.indexOf(selected));
+    showFailures(selected);
+  }
+}
+put("counts",[count(data.reports,"report"),count(data.tests,"distinct failing test"),count(data.groups.length,"group")].join(" · "));
+if (data.warnings && data.warnings.length) {
+  put("warnings","Incomplete recording · " + data.warnings.join(", "));
+  $("warnings").hidden = false;
+}
+for (const [name,n] of Object.entries(data.verdicts)) {
+  if (n) filter.add(new Option(title(name) + " (" + n + ")",name));
+}
+data.groups.forEach(choice);
+$("compact").onchange = event => select(data.groups[Number(event.target.value)]);
+query.oninput = filter.onchange = update;
+$("reset").onclick = () => {
+  query.value = filter.value = "";
+  update();
+  query.focus();
+};
+update();
+</script>
+</body>
+</html>
