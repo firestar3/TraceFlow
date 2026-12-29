@@ -1,7 +1,6 @@
 """Opt-in pytest reports and test-order diagnostics."""
 
 import hashlib
-import itertools
 import re
 import sys
 from pathlib import Path
@@ -104,6 +103,7 @@ def pytest_configure(config):
 
 def _save(directory, item, recording):
     from ._report import render_html, render_json
+    from ._reports import write_pair
 
     # Parametrized node IDs can include private data. Never use them as labels.
     name = getattr(item, "originalname", None) or "test"
@@ -113,21 +113,7 @@ def _save(directory, item, recording):
     data = (title, recording.calls, recording.truncated)
     html = render_html(*data, incomplete=recording.interrupted)
     payload = render_json(*data, incomplete=recording.interrupted)
-    directory.mkdir(parents=True, exist_ok=True)
-    for number in itertools.count(1):
-        stem = title if number == 1 else f"{title}-{number}"
-        page = directory / (stem + ".html")
-        trace = directory / (stem + ".json")
-        if trace.exists():
-            continue
-        try:
-            stream = page.open("x", encoding="utf-8")
-        except FileExistsError:
-            continue
-        with stream, trace.open("x", encoding="utf-8") as output:
-            stream.write(html)
-            output.write(payload)
-        return page
+    return write_pair(directory, title, html, payload)
 
 
 class _Reports:

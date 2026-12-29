@@ -1,9 +1,10 @@
 """Redacted local reports and opt-in GitHub Actions output."""
 
 import html
-import itertools
 import json
 import pkgutil
+
+from .._reports import write_pair
 
 
 def suggestion(change):
@@ -31,22 +32,8 @@ def save(directory, report):
     template = pkgutil.get_data("traceflow._why", "report.html").decode("utf-8")
     payload = json.dumps(report, indent=2, allow_nan=False)
     page = template.replace("{{data}}", payload.replace("<", r"\u003c"))
-    directory.mkdir(parents=True, exist_ok=True)
     name = "why-" + report["test"]["id"]
-    for number in itertools.count(1):
-        stem = name if number == 1 else f"{name}-{number}"
-        path = directory / (stem + ".html")
-        trace = directory / (stem + ".json")
-        if trace.exists():
-            continue
-        try:
-            stream = path.open("x", encoding="utf-8")
-        except FileExistsError:
-            continue
-        with stream, trace.open("x", encoding="utf-8") as output:
-            stream.write(page)
-            output.write(payload + "\n")
-        return path
+    return write_pair(directory, name, page, payload + "\n")
 
 
 def _location(site):
