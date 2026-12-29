@@ -62,6 +62,10 @@ class Settings:
         return self.flag
 
 
+class RegionalSettings(Settings):
+    flag = False
+
+
 def read_flag():
     return Settings.flag
 
@@ -379,6 +383,71 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(self.monitor.reads[flag]["phase"], "setup")
         self.assertTrue(choose_flag(True))
         self.assertEqual(set(self.monitor.reads), {flag, backup})
+
+    def test_other_helpers_skip_a_recorded_setting_but_keep_writes(self):
+        flag, backup = self.change_flags("backup")
+        self.monitor.begin()
+        self.assertTrue(read_flag())
+        with patch.object(self.monitor, "_class_resource", wraps=self.monitor._class_resource) as resolve:
+            self.assertTrue(choose_flag(False))
+            self.assertTrue(update_flag(False))
+            resolve.assert_not_called()
+        self.assertEqual(set(self.monitor.reads), {flag})
+        self.assertTrue(update_flag(True))
+        self.assertEqual(set(self.monitor.writes), {flag})
+        self.assertTrue(choose_flag(True))
+        self.assertEqual(set(self.monitor.reads), {flag, backup})
+
+    def test_repeated_writes_do_not_hide_the_same_flag_on_another_class(self):
+        flag = self.track_flag()
+        self.addCleanup(setattr, RegionalSettings, "flag", RegionalSettings.flag)
+        Settings.flag = RegionalSettings.flag = True
+        regional = ("class", __name__ + ".RegionalSettings.flag")
+        self.monitor.active = False
+        self.state.advance(RecordedTest("writer", {}), self.monitor.writes)
+        for first, second, written, read in (
+            (Settings, RegionalSettings, flag, regional),
+            (RegionalSettings, Settings, regional, flag),
+        ):
+            self.monitor.begin()
+            first.set_flag(True)
+            first.set_flag(True)
+            self.assertTrue(first.enabled())
+            self.assertTrue(second.enabled())
+            self.assertEqual(set(self.monitor.writes), {written})
+            self.assertEqual(set(self.monitor.reads), {read})
+            self.monitor.active = False
+
+    def test_new_change_restores_reads_in_both_readers_and_writers(self):
+        flag = self.track_flag()
+        self.addCleanup(setattr, Settings, "backup", Settings.backup)
+        Settings.backup = True
+        self.monitor.active = False
+        self.state.advance(RecordedTest("backup", {}), self.monitor.writes)
+        self.monitor.begin()
+        for _ in range(10):
+            self.assertFalse(choose_flag(False))
+            self.assertFalse(update_flag(False))
+        self.assertFalse(self.monitor.reads)
+        Settings.flag = True
+        self.monitor.active = False
+        self.state.advance(RecordedTest("flag", {}), self.monitor.writes)
+
+        for reader in (choose_flag, update_flag):
+            self.monitor.begin()
+            self.assertTrue(reader(False))
+            self.assertEqual(set(self.monitor.reads), {flag})
+            self.monitor.active = False
+
+    def test_failed_read_callback_leaves_the_setting_pending(self):
+        flag, = self.change_flags()
+        self.monitor.begin()
+        with patch.object(self.monitor, "_class_resource", side_effect=RuntimeError("observer failed")):
+            self.assertTrue(read_flag())
+        self.assertIn("monitoring event skipped", self.state.limits)
+        self.assertFalse(self.monitor.reads)
+        self.assertTrue(read_flag())
+        self.assertIn(flag, self.monitor.reads)
 
     def test_short_branches_only_rearm_after_sustained_repeats(self):
         self.monitor.install()

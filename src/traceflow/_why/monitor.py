@@ -50,15 +50,15 @@ class Monitor:
         self.unread = {}
         self.planned_changes = None
         self.planned_readers = {}
+        self.reader_names = {}
         self.rearm = set()
         self.repeat_counts = {}
-        self.waiting_for = {}
         self.last_offsets = {}
-        self.pending_names = None
         self.loads = defaultdict(set)
         self.pending_readers = defaultdict(set)
         self.stores = set()
-        self.blocked_writers = set()
+        self.paused_loads = defaultdict(set)
+        self.pending_writers = set()
         self.watching = set()
         self.reads = {}
         self.writes = {}
@@ -113,16 +113,16 @@ class Monitor:
         self.pending_readers.clear()
         self.loads.clear()
         self.stores.clear()
-        self.blocked_writers.clear()
+        self.paused_loads.clear()
+        self.pending_writers.clear()
         self.watching.clear()
         self.unread.clear()
         self.planned_changes = None
         self.planned_readers.clear()
+        self.reader_names.clear()
         self.rearm.clear()
         self.repeat_counts.clear()
-        self.waiting_for.clear()
         self.last_offsets.clear()
-        self.pending_names = None
 
     def _index(self):
         self._clear_targets()
@@ -167,7 +167,7 @@ class Monitor:
                 if writes and key not in self.stores:
                     self.stores.add(key)
                     if not self._instructions(key, peers):
-                        self.blocked_writers.add(key)
+                        self.pending_writers.add(key)
 
     def _readers(self, kind, name):
         if kind == "class":
@@ -249,17 +249,10 @@ class Monitor:
             return
         if self.state.revision != self.revision:
             self._index()
-        elif self.blocked_writers:
-            peers = self._other_tools()
-            for key in self.blocked_writers.copy():
-                if self._instructions(key, peers):
-                    self.blocked_writers.remove(key)
         self.thread = threading.get_ident()
         self.last_offsets.clear()
-        self.pending_names = None
         changed = self.state.changes
-        if not changed and not self.watching and id(self.get) not in self.targets:
-            self.unread.clear()
+        if not changed and self.planned_changes == changed.keys() and not self.pending_writers:
             self.active = True
             return
         # A read cannot connect two tests until a change has survived teardown.
@@ -277,8 +270,11 @@ class Monitor:
             to_enable = self._select_readers(changed)
             to_enable.update(self.rearm & self.watching)
         self.unread = self.planned_readers.copy()
-        if to_enable:
+        if to_enable or self.pending_writers:
             peers = self._other_tools()
+            for key in self.pending_writers.copy():
+                if self._instructions(key, peers):
+                    self.pending_writers.remove(key)
             for key in to_enable:
                 if self._instructions(key, peers):
                     self.watching.add(key)
@@ -291,21 +287,32 @@ class Monitor:
 
     def _select_readers(self, changed):
         self.planned_readers.clear()
+        self.reader_names.clear()
         watch = set()
         for resource in changed:
             if resource[0] in ("global", "class"):
                 readers = self._readers(*resource)
-                if readers:
-                    watch.update(readers)
-                    self.planned_readers[resource] = readers
+                name = resource[1].rpartition(".")[2]
+                self.planned_readers.setdefault(name, {})[resource] = readers
+                watch.update(readers)
+                for key in self.paused_loads.pop(name, ()):
+                    if key in self.stores:
+                        self.pending_writers.add(key)
+                    else:
+                        self.rearm.add(key)
         watch.difference_update(self.stores)
         for key in self.watching - watch:
             self._unwatch(key)
         self.planned_changes = set(changed)
         return watch - self.watching
 
-    def _record(self, frame, key, read, line=None):
-        if read and (key not in self.state.changes or key in self.reads or key in self.writes):
+    def _record(self, frame, key, read, line=None, name=None):
+        bindings = self.unread.get(name, ())
+        if name is None:
+            pending = key in self.state.changes and key not in self.reads and key not in self.writes
+        else:
+            pending = key in bindings
+        if read and not pending:
             return
         if len(self.reads) + len(self.writes) >= _MAX_EVENTS:
             self.state.limits.add("event limit")
@@ -318,7 +325,14 @@ class Monitor:
                     info["fixture"] = self.fixture
                 target = self.reads if read else self.writes
                 target[key] = info
-                self.unread.pop(key, None)
+                if bindings and pending:
+                    if len(bindings) == 1:
+                        del self.unread[name]
+                    else:
+                        if bindings is self.planned_readers[name]:
+                            bindings = bindings.copy()
+                            self.unread[name] = bindings
+                        del bindings[key]
                 return
             frame = frame.f_back
             line = None
@@ -347,7 +361,7 @@ class Monitor:
     def _return(self, frame, code, offset, args):
         if id(code) in self.masked_loads:
             if self.unread:
-                self._access(frame, code, offset, args)
+                self._instruction(code, offset, frame)
             return self.api.DISABLE
         return self._environment(frame, code, offset, args)
 
@@ -379,83 +393,85 @@ class Monitor:
     def _reader_needed(self, key, frame):
         if not self.unread:
             return False
-        if self.waiting_for.get(key) in self.unread:
-            return True
-        for change, readers in self.unread.items():
-            if key in readers:
-                self.waiting_for[key] = change
-                return True
-        module = dict.get(frame.f_globals, "__name__")
-        if type(module) is str:
-            prefix = module + "."
-            for name in self.codes[key].co_names:
-                resource = ("global", prefix + name)
-                if resource in self.unread:
-                    self.waiting_for[key] = resource
+        names = self.reader_names.get(key)
+        if names is None:
+            names = self.codes[key].co_names
+            if len(names) > len(self.planned_readers):
+                names = tuple(n for n in names if n in self.planned_readers)
+            self.reader_names[key] = names
+        for name in names:
+            bindings = self.unread.get(name)
+            if not bindings:
+                continue
+            for readers in bindings.values():
+                if key in readers:
                     return True
+            module = dict.get(frame.f_globals, "__name__")
+            if type(module) is str and ("global", module + "." + name) in bindings:
+                return True
         return False
 
-    def _name_pending(self, name):
-        if self.pending_names is None:
-            pending = defaultdict(list)
-            for binding in self.state.changes:
-                if binding[0] in ("global", "class"):
-                    pending[binding[1].rpartition(".")[2]].append(binding)
-            self.pending_names = pending
-        bindings = self.pending_names.get(name)
-        while bindings and (bindings[-1] in self.reads or bindings[-1] in self.writes):
-            bindings.pop()
-        return bool(bindings)
-
     def _prior_pending(self, prior):
-        return any(self._name_pending(name) for name, _ in prior)
+        return any(name in self.unread for name, _ in prior)
 
-    def _access(self, frame, code, offset, unused):
-        key = id(code)
-        events = self.operations.get(key)
-        if events is None:
-            events = operations(code, self.receivers.get(key), key in self.masked_loads)
-            self.operations[key] = events
-        event = events.get(offset)
-        if not event:
-            return self.api.DISABLE
-        read, name, receiver, prior = event
-        if read and key in self.watching:
-            if self.unread and offset > self.last_offsets.get(key, -1):
-                self.last_offsets[key] = offset
-            elif not self._reader_needed(key, frame):
-                self._unwatch(key)
-                self.rearm.add(key)
-                return
-            elif not self._name_pending(name) and (prior is None or not self._prior_pending(prior)):
-                repeats = self.repeat_counts.get(key, 0)
-                if repeats < _REPEATS_BEFORE_DISABLE:
-                    self.repeat_counts[key] = repeats + 1
-                    return
-                self.rearm.add(key)
-                return self.api.DISABLE
-        elif read and not self.unread:
-            # A writer can still change the next test, even after every read is known.
+    def _instruction(self, code, offset, frame=None):
+        if not self.active:
             return
+        try:
+            if threading.get_ident() != self.thread:
+                return
+            key = id(code)
+            events = self.operations.get(key)
+            if events is None:
+                events = operations(code, self.receivers.get(key), key in self.masked_loads)
+                self.operations[key] = events
+            event = events.get(offset)
+            if not event:
+                return self.api.DISABLE
+            read, name, receiver, prior = event
+            if read and key in self.watching:
+                if self.unread and offset > self.last_offsets.get(key, -1):
+                    self.last_offsets[key] = offset
+                elif not self._reader_needed(key, frame or sys._getframe(1)):
+                    self._unwatch(key)
+                    self.rearm.add(key)
+                    return
+                elif name not in self.unread and (prior is None or not self._prior_pending(prior)):
+                    repeats = self.repeat_counts.get(key, 0)
+                    if repeats < _REPEATS_BEFORE_DISABLE:
+                        self.repeat_counts[key] = repeats + 1
+                        return
+                    self.rearm.add(key)
+                    return self.api.DISABLE
+            if read and prior is None and name not in self.unread:
+                # A writer can still change the next test, even after every read is known.
+                if name in self.planned_readers:
+                    return
+                self.paused_loads[name].add(key)
+                return self.api.DISABLE
+            self._access(frame or sys._getframe(1), read, name, receiver, prior)
+        except Exception:  # noqa: BLE001
+            self.state.limits.add("monitoring event skipped")
+
+    def _access(self, frame, read, name, receiver, prior):
         if receiver is None or prior is not None:
             module = frame.f_globals.get("__name__")
             owner = sys.modules.get(module) if type(module) is str else None
             if type(owner) is ModuleType and vars(owner) is frame.f_globals:
                 if prior is not None:
                     for binding, line in prior:
-                        self._record(frame, ("global", module + "." + binding), True, line)
+                        if binding in self.unread:
+                            self._record(frame, ("global", module + "." + binding), True, line, binding)
                 if receiver is None and name is not None:
-                    self._record(frame, ("global", module + "." + name), read)
-        if receiver is not None:
+                    self._record(frame, ("global", module + "." + name), read, name=name)
+        if receiver is not None and (not read or name in self.unread):
             resource = self._class_resource(frame, receiver, name, read)
             if resource is not None:
-                self._record(frame, resource, read)
-
-    _instruction = _event(_access)
+                self._record(frame, resource, read, name=name)
 
     @_event
     def _line(self, frame, code, line, unused):
-        self._access(frame, code, frame.f_lasti, unused)
+        self._instruction(code, frame.f_lasti, frame)
         return self.api.DISABLE
 
     def close(self):
