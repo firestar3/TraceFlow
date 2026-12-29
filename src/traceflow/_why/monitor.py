@@ -43,7 +43,8 @@ class Monitor:
         self.targets = {}
         self.callbacks = {}
         self.operations = {}
-        self.line_readers = set()
+        self.masked_loads = set()
+        self.direct_lines = set()
         self.receivers = {}
         self.class_names = {}
         self.unread = {}
@@ -74,9 +75,11 @@ class Monitor:
             self.api.use_tool_id(tool, "TraceFlow Why")
             self.tool = tool
             events = self.api.events
+            self.read_events = events.INSTRUCTION | events.LINE | events.PY_RETURN
             self.callbacks = {
-                events.PY_START: self._env, events.PY_RETURN: self._env,
+                events.PY_START: self._env, events.PY_RETURN: self._return,
                 events.C_RETURN: self._memory, events.INSTRUCTION: self._instruction,
+                events.LINE: self._line,
             }
             for event, callback in self.callbacks.items():
                 self.api.register_callback(tool, event, callback)
@@ -103,7 +106,8 @@ class Monitor:
         self.targets.clear()
         self.codes.clear()
         self.operations.clear()
-        self.line_readers.clear()
+        self.masked_loads.clear()
+        self.direct_lines.clear()
         self.receivers.clear()
         self.class_names.clear()
         self.pending_readers.clear()
@@ -182,28 +186,58 @@ class Monitor:
     def _other_tools(self):
         return [i for i in range(6) if i != self.tool and self.api.get_tool(i) is not None]
 
-    def _instructions(self, key, peers):
-        code = self.codes[key]
-        mask = self.api.events.INSTRUCTION
+    def _shared_events(self, key, peers):
+        """Choose local events without reactivating lines another tool has disabled."""
+        events = self.api.events
+        other = 0
         for tool in peers:
-            other = self.api.get_events(tool) | self.api.get_local_events(tool, code)
-            if other & mask:
-                self.state.limits.add("instruction events busy")
-                return False
-            if (sys.version_info < (3, 15) and key not in self.line_readers
-                    and other & (self.api.events.LINE | self.api.events.PY_START)):
-                self.line_readers.add(key)
-                self.operations.pop(key, None)
+            other |= self.api.get_events(tool) | self.api.get_local_events(tool, self.codes[key])
+        if other & events.INSTRUCTION:
+            self.state.limits.add("instruction events busy")
+            return 0
+        mask = events.INSTRUCTION
+        if sys.version_info < (3, 15):
+            if key in self.direct_lines:
+                mask |= events.LINE
+            elif other & events.LINE:
+                mask |= events.PY_RETURN & ~other
+                if key not in self.masked_loads:
+                    self.masked_loads.add(key)
+                    self.operations.pop(key, None)
+            elif other & events.PY_START:
+                return mask | events.LINE | events.PY_START
+        if len(peers) > 1 and other & events.PY_START and other & events.LINE:
+            mask |= events.PY_START
+        return mask
+
+    def _instructions(self, key, peers):
+        """Request PY_START only during setup so a second line tool cannot mask instructions."""
+        events = self.api.events
+        mask = self._shared_events(key, peers) if peers else events.INSTRUCTION
+        if not mask:
+            return False
+        code = self.codes[key]
         current = self.targets.get(key, 0)
-        if current & mask:
-            self.api.set_local_events(self.tool, code, current & ~mask)
-            self.api.set_local_events(self.tool, code, current)
-            return True
-        self._target(code, current | mask)
-        return key in self.targets
+        if current & events.INSTRUCTION:
+            self.api.set_local_events(self.tool, code, current & ~events.INSTRUCTION)
+            if current & self.read_events == mask:
+                self.api.set_local_events(self.tool, code, current)
+                return True
+        mask |= current & ~self.read_events
+        self._target(code, mask)
+        if key not in self.targets:
+            return False
+        if mask & events.PY_START:
+            self._target(code, mask & ~events.PY_START)
+            if mask & events.LINE:
+                self.direct_lines.add(key)
+                if key in self.masked_loads:
+                    self.masked_loads.remove(key)
+                    self.operations.pop(key, None)
+        return True
 
     def _unwatch(self, key):
-        self._target(self.codes[key], self.targets[key] & ~self.api.events.INSTRUCTION)
+        self._target(self.codes[key], self.targets[key] & ~self.read_events)
         self.watching.remove(key)
 
     def begin(self):
@@ -270,14 +304,14 @@ class Monitor:
         self.planned_changes = set(changed)
         return watch - self.watching
 
-    def _record(self, frame, key, read):
+    def _record(self, frame, key, read, line=None):
         if read and (key not in self.state.changes or key in self.reads or key in self.writes):
             return
         if len(self.reads) + len(self.writes) >= _MAX_EVENTS:
             self.state.limits.add("event limit")
             return
         while frame:
-            site = self.state.sources.location(frame)
+            site = self.state.sources.location(frame, line)
             if site:
                 info = {"phase": self.phase, "site": site}
                 if self.fixture:
@@ -287,9 +321,9 @@ class Monitor:
                 self.unread.pop(key, None)
                 return
             frame = frame.f_back
+            line = None
 
-    @_event
-    def _env(self, frame, code, offset, unused):
+    def _environment(self, frame, code, offset, unused):
         args = frame.f_locals
         name = args.get("key")
         if type(name) is bytes:
@@ -306,6 +340,16 @@ class Monitor:
         self._record(frame.f_back, key, code is self.get)
         if key in self.reads or key in self.writes:
             self.pending_env.discard(name)
+
+    _env = _event(_environment)
+
+    @_event
+    def _return(self, frame, code, offset, args):
+        if id(code) in self.masked_loads:
+            if self.unread:
+                self._access(frame, code, offset, args)
+            return self.api.DISABLE
+        return self._environment(frame, code, offset, args)
 
     @_event
     def _memory(self, frame, code, offset, args):
@@ -363,12 +407,14 @@ class Monitor:
             bindings.pop()
         return bool(bindings)
 
-    @_event
-    def _instruction(self, frame, code, offset, unused):
+    def _prior_pending(self, prior):
+        return any(self._name_pending(name) for name, _ in prior)
+
+    def _access(self, frame, code, offset, unused):
         key = id(code)
         events = self.operations.get(key)
         if events is None:
-            events = operations(code, self.receivers.get(key), key in self.line_readers)
+            events = operations(code, self.receivers.get(key), key in self.masked_loads)
             self.operations[key] = events
         event = events.get(offset)
         if not event:
@@ -381,7 +427,7 @@ class Monitor:
                 self._unwatch(key)
                 self.rearm.add(key)
                 return
-            elif not self._name_pending(name) and (prior is None or not self._name_pending(prior)):
+            elif not self._name_pending(name) and (prior is None or not self._prior_pending(prior)):
                 repeats = self.repeat_counts.get(key, 0)
                 if repeats < _REPEATS_BEFORE_DISABLE:
                     self.repeat_counts[key] = repeats + 1
@@ -396,13 +442,21 @@ class Monitor:
             owner = sys.modules.get(module) if type(module) is str else None
             if type(owner) is ModuleType and vars(owner) is frame.f_globals:
                 if prior is not None:
-                    self._record(frame, ("global", module + "." + prior), True)
-                if receiver is None:
+                    for binding, line in prior:
+                        self._record(frame, ("global", module + "." + binding), True, line)
+                if receiver is None and name is not None:
                     self._record(frame, ("global", module + "." + name), read)
         if receiver is not None:
             resource = self._class_resource(frame, receiver, name, read)
             if resource is not None:
                 self._record(frame, resource, read)
+
+    _instruction = _event(_access)
+
+    @_event
+    def _line(self, frame, code, line, unused):
+        self._access(frame, code, frame.f_lasti, unused)
+        return self.api.DISABLE
 
     def close(self):
         self.active = False

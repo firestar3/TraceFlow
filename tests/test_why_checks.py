@@ -30,6 +30,20 @@ def choose_rate(regular):
     return (RATE if regular else SURCHARGE) + 1
 
 
+def total_price():
+    return (
+        RATE
+        + SURCHARGE
+    )
+
+
+def extra_charge(express):
+    return (
+        express
+        and SURCHARGE
+    )
+
+
 class Settings:
     flag = False
     regular = False
@@ -616,6 +630,65 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(set(self.monitor.reads), {("global", __name__ + ".RATE")})
         self.assertEqual(choose_rate(False), 21)
         self.assertIn(("global", __name__ + ".SURCHARGE"), self.monitor.reads)
+
+    def test_line_coverage_preserves_multiline_read_locations(self):
+        self.track_prices_with_coverage(total_price)
+        first = total_price.__code__.co_firstlineno
+        for _ in range(2):
+            self.assertEqual(total_price(), 30)
+            sites = {key[1]: event["site"]["line"] for key, event in self.monitor.reads.items()}
+            self.assertEqual(sites, {__name__ + ".RATE": first + 2, __name__ + ".SURCHARGE": first + 3})
+            self.monitor.active = False
+            self.monitor.begin()
+
+    def track_lines_on_entry(self, func):
+        api = sys.monitoring
+        slot = next((i for i in (1, 5) if api.get_tool(i) is None), None)
+        if slot is None:
+            self.skipTest("requires a free slot for line coverage")
+        lines = []
+
+        def start(code, offset):
+            api.set_local_events(slot, code, api.events.LINE)
+
+        def cover(code, line):
+            lines.append(line)
+            return api.DISABLE
+
+        api.use_tool_id(slot, "coverage on entry")
+        self.addCleanup(api.free_tool_id, slot)
+        for event, callback in ((api.events.PY_START, start), (api.events.LINE, cover)):
+            api.register_callback(slot, event, callback)
+            self.addCleanup(api.register_callback, slot, event, None)
+        api.set_local_events(slot, func.__code__, api.events.PY_START)
+        self.addCleanup(api.set_local_events, slot, func.__code__, 0)
+        return lines
+
+    def test_second_line_collector_keeps_the_first_collectors_events(self):
+        second = self.track_lines_on_entry(price)
+        first = self.track_prices_with_coverage(price)
+        self.assertEqual(price(False), 10)
+        self.assertEqual(set(self.monitor.reads), {("global", __name__ + ".RATE")})
+        self.assertEqual(price(True), 30)
+        self.assertIn(("global", __name__ + ".SURCHARGE"), self.monitor.reads)
+        line = price.__code__.co_firstlineno
+        self.assertEqual(first, [line + 1, line + 3, line + 2])
+        self.assertEqual(second, first)
+
+    def test_coverage_on_entry_preserves_a_short_circuit_read(self):
+        lines = self.track_lines_on_entry(extra_charge)
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+        with patch.object(sys.modules[__name__], "SURCHARGE", 20):
+            self.state.advance(RecordedTest("prices", {}), {})
+            self.monitor.begin()
+            self.assertFalse(extra_charge(False))
+            self.assertFalse(self.monitor.reads)
+            self.assertEqual(extra_charge(True), 20)
+            read = self.monitor.reads["global", __name__ + ".SURCHARGE"]
+            self.assertEqual(read["site"]["line"], extra_charge.__code__.co_firstlineno + 3)
+            self.assertEqual(lines.count(read["site"]["line"]), 1)
 
     def test_other_instruction_listener_keeps_its_events_and_why_can_retry(self):
         api = sys.monitoring

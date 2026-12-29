@@ -43,26 +43,39 @@ def _receiver(previous, argument):
     return None
 
 
-def _previous_global(previous, op):
-    """A LINE listener returning DISABLE can mask the first load on a line.
-
-    Its next instruction proves the load ran only on an unbroken path.
-    Requiring the same source line also keeps the recorded location exact.
-    """
-    if previous is None or previous.opname != "LOAD_GLOBAL" or op.is_jump_target:
-        return None
-    line = previous.positions.lineno
-    if line is not None and line == op.positions.lineno:
-        return previous.argval
-    return None
+def _line_witnesses(instructions):
+    """Recover global reads hidden by line coverage only on an unbroken path."""
+    jumps = {}
+    for op in instructions:
+        if op.opcode in dis.hasjrel:
+            jumps.setdefault(op.argval, set()).add(op.positions.lineno)
+    witnesses = {}
+    pending = []
+    after_resume = False
+    for op in instructions:
+        masked = after_resume or op.starts_line
+        after_resume = op.opname == "RESUME"
+        if op.is_jump_target or after_resume:
+            pending.clear()
+            masked = masked or jumps.get(op.offset) != {op.positions.lineno}
+        if pending and (not masked or op.opname in ("RETURN_VALUE", "RETURN_CONST")):
+            witnesses[op.offset] = pending
+            pending = []
+        if masked and op.opname == "LOAD_GLOBAL" and op.positions.lineno is not None:
+            pending.append((op.argval, op.positions.lineno))
+    return witnesses
 
 
 def operations(code, argument, line_events=False):
     """Map instruction offsets to reads and writes with a known receiver."""
+    instructions = dis.get_instructions(code)
+    if line_events:
+        instructions = list(instructions)
+        witnesses = _line_witnesses(instructions)
     events = {}
     previous = None
-    for op in dis.get_instructions(code):
-        prior = _previous_global(previous, op) if line_events else None
+    for op in instructions:
+        prior = witnesses.get(op.offset) if line_events else None
         if op.opname in ("LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL"):
             events[op.offset] = op.opname == "LOAD_GLOBAL", op.argval, None, prior
         elif op.opname in ("LOAD_ATTR", "STORE_ATTR", "DELETE_ATTR") and previous is not None:
@@ -71,6 +84,6 @@ def operations(code, argument, line_events=False):
             if receiver:
                 events[op.offset] = op.opname == "LOAD_ATTR", op.argval, receiver, prior
         if prior is not None and op.offset not in events:
-            events[op.offset] = True, prior, None, None
+            events[op.offset] = True, None, None, prior
         previous = op
     return events

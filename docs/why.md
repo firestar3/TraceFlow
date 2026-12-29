@@ -174,9 +174,12 @@ Module filters do not turn off process state tracking.
   begun monitoring a function can interrupt source tracking without a warning.
   Run the two tools separately if you need the exact read and write locations.
   On CPython 3.12 through 3.14, a coverage tool can hide the first global
-  read on a line when it stops counting that line. Why can recover the read
-  when the next instruction on the same line proves it ran. It skips this
-  check at branch joins, where another path could have bypassed the read.
+  read on a line when it stops counting that line. When coverage starts
+  on function entry, Why can observe the read directly. If coverage was
+  already tracking the function, Why uses later instructions or the return
+  to confirm reads and keep their original line numbers. A read can still
+  be missing where two branches join, such as the second operand of
+  `enabled and DISCOUNT`. Run without coverage to check those locations.
 - **Repeated reads** keep the first observed location for each changed
   setting in a test. For example, a pricing helper might read its regular
   rate thousands of times before it reads a changed discount. Why can skip
