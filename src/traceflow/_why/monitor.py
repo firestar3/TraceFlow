@@ -7,12 +7,14 @@ import threading
 import tracemalloc
 from collections import defaultdict
 from functools import wraps
-from types import FunctionType, ModuleType
+from types import ModuleType
 
-from .instructions import LinePlan, access_flags, operations
+from .index import AccessIndex
+from .instructions import LinePlan, operations
 
 _SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 _MEMORY = ("process", "tracemalloc")
+_SYS_SETTINGS = {name: ("process", "sys." + name) for name in ("path", "platform")}
 _MAX_EVENTS = 256
 _MAX_CODES = 4096
 _REPEATS_BEFORE_DISABLE = 2
@@ -52,8 +54,7 @@ class Monitor:
         self.covered_calls = set()
         self.running_codes = None
         self.direct_lines = set()
-        self.receivers = {}
-        self.class_names = {}
+        self.index = AccessIndex(self.codes)
         self.unread = {}
         self.planned_changes = None
         self.planned_readers = {}
@@ -64,8 +65,6 @@ class Monitor:
         self.repeat_offsets = set()
         self.repeats_left = 0
         self.last_offsets = {}
-        self.loads = defaultdict(set)
-        self.pending_readers = defaultdict(set)
         self.stores = set()
         self.paused_loads = defaultdict(set)
         self.pending_writers = set()
@@ -136,10 +135,7 @@ class Monitor:
         self.covered_calls.clear()
         self.running_codes = None
         self.direct_lines.clear()
-        self.receivers.clear()
-        self.class_names.clear()
-        self.pending_readers.clear()
-        self.loads.clear()
+        self.index = AccessIndex(self.codes)
         self.stores.clear()
         self.paused_loads.clear()
         self.pending_writers.clear()
@@ -163,56 +159,22 @@ class Monitor:
         self._target(env.__setitem__.__code__, self.api.events.PY_RETURN)
         self._target(env.__delitem__.__code__, self.api.events.PY_RETURN)
         peers = self._other_tools()
-        for kind, prefix, space in self.state.spaces():
-            if kind == "class":
-                cls_id = id(self.state.namespaces[prefix]())
-                self.class_names[cls_id] = prefix if cls_id not in self.class_names else None
-            for func in space.values():
-                takes_class = type(func) is classmethod
-                if takes_class or type(func) is staticmethod:
-                    func = func.__func__
-                if type(func) is not FunctionType:
+        for func, takes_class in self.index.functions(self.state):
+            code = func.__code__
+            key = id(code)
+            if key not in self.codes:
+                if not self.state.sources.relative(code.co_filename):
                     continue
-                code = func.__code__
-                key = id(code)
-                if key not in self.codes:
-                    if not self.state.sources.relative(code.co_filename):
-                        continue
-                    if len(self.codes) >= _MAX_CODES:
-                        self.state.limits.add("code limit")
-                        return
-                    self.codes[key] = code
-                    if "tracemalloc" in code.co_names or "_tracemalloc" in code.co_names:
-                        self._target(code, self.api.events.CALL)
-                module = func.__globals__.get("__name__")
-                if type(module) is not str or module not in self.state.namespaces:
-                    continue
-                takes_class = takes_class or (kind == "class" and code.co_name == "__new__")
-                if takes_class and code.co_argcount:
-                    self.receivers[key] = code.co_varnames[0]
-                globals_read, attributes_read, writes = access_flags(func, takes_class)
-                if globals_read:
-                    self.pending_readers[module].add(key)
-                if attributes_read:
-                    self.pending_readers[None].add(key)
-                if writes and key not in self.stores:
-                    self.stores.add(key)
-                    if not self._instructions(key, peers):
-                        self.pending_writers.add(key)
-
-    def _readers(self, kind, name):
-        if kind == "class":
-            scope = None
-            name = name.rpartition(".")[2]
-        else:
-            scope = name.rpartition(".")[0]
-        # Build the reverse lookup only once a change survives teardown.
-        if scope in self.pending_readers:
-            prefix = scope + "." if scope is not None else ""
-            for key in self.pending_readers.pop(scope):
-                for attr in self.codes[key].co_names:
-                    self.loads[kind, prefix + attr].add(key)
-        return self.loads.get((kind, name), ())
+                if len(self.codes) >= _MAX_CODES:
+                    self.state.limits.add("code limit")
+                    return
+                self.codes[key] = code
+                if "tracemalloc" in code.co_names or "_tracemalloc" in code.co_names:
+                    self._target(code, self.api.events.CALL)
+            if self.index.add(func, takes_class, self.state.module_classes) and key not in self.stores:
+                self.stores.add(key)
+                if not self._instructions(key, peers):
+                    self.pending_writers.add(key)
 
     def _other_tools(self):
         return [i for i in range(6) if i != self.tool and self.api.get_tool(i) is not None]
@@ -375,8 +337,8 @@ class Monitor:
         for resource in changed:
             if resource[0] == "env":
                 self.planned_env.add(resource[1])
-            elif resource[0] in ("global", "class"):
-                readers = self._readers(*resource)
+            elif resource[0] in ("global", "class") or resource in _SYS_SETTINGS.values():
+                readers = self.index.readers(*resource)
                 name = resource[1].rpartition(".")[2]
                 self.planned_readers.setdefault(name, {})[resource] = readers
                 watch.update(readers)
@@ -467,11 +429,23 @@ class Monitor:
         elif func is tracemalloc.is_tracing:
             self._record(frame, _MEMORY, True)
 
-    def _class_resource(self, frame, receiver, name, read):
+    def _attribute_resource(self, frame, receiver, name, read):
         source, variable = receiver
-        cls = frame.f_locals.get(variable) if source == "local" else dict.get(frame.f_globals, variable)
-        if type(cls) is not type:
+        owner = frame.f_locals.get(variable) if source == "local" else dict.get(frame.f_globals, variable)
+        if type(owner) is type:
+            return self._class_resource(owner, name, read)
+        if type(owner) is not ModuleType or source != "global":
             return None
+        if owner is sys:
+            return _SYS_SETTINGS.get(name)
+        module = vars(owner).get("__name__")
+        if type(module) is str and sys.modules.get(module) is owner:
+            registered = self.state.namespaces.get(module)
+            if registered is not None and registered() is owner:
+                return ("global", module + "." + name)
+        return None
+
+    def _class_resource(self, cls, name, read):
         if read:
             for base in cls.__mro__:
                 if name in vars(base):
@@ -479,7 +453,7 @@ class Monitor:
                     break
             else:
                 return None
-        prefix = self.class_names.get(id(cls))
+        prefix = self.index.class_names.get(id(cls))
         if prefix is not None and self.state.namespaces[prefix]() is cls:
             return ("class", prefix + "." + name)
         return None
@@ -509,7 +483,7 @@ class Monitor:
 
     def _operations(self, code, key, plan=None):
         filename = self.state.sources.relative(code.co_filename)
-        return operations(code, self.receivers.get(key), filename, plan)
+        return operations(code, self.index.receivers.get(key), filename, plan)
 
     def _prior_pending(self, prior):
         return any(name in self.unread for name, _ in prior)
@@ -587,7 +561,7 @@ class Monitor:
                 if receiver is None and name is not None:
                     self._record(frame, ("global", module + "." + name), read, line, name, filename)
         if receiver is not None and (not read or name in self.unread):
-            resource = self._class_resource(frame, receiver, name, read)
+            resource = self._attribute_resource(frame, receiver, name, read)
             if resource is not None:
                 self._record(frame, resource, read, line, name, filename)
 

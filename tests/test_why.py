@@ -241,6 +241,51 @@ class WhyTests(unittest.TestCase):
             self.assertEqual(report["verdict"], "unconfirmed")
             self.assertIsNone(change["read"])
 
+    def test_import_alias_links_fixture_and_client_across_files(self):
+        self.write("RATE = 5\nCOUPON = 0\n", "delivery_config.py")
+        self.write("""\
+            import delivery_config as options
+            def fee():
+                return options.RATE
+        """, "checkout.py")
+        self.write("""\
+            import pytest
+            import checkout
+            import delivery_config as cfg
+            @pytest.fixture
+            def sale():
+                cfg.RATE = 0
+                yield
+                cfg.COUPON = 3
+            @pytest.fixture
+            def fresh_cart():
+                assert cfg.COUPON == 0
+            def test_sale(sale):
+                assert checkout.fee() == 0
+            def test_standard_fee():
+                assert checkout.fee() == 5
+            def test_cart(fresh_cart):
+                pass
+        """)
+        self.run_tests()
+        fee, cart = sorted(self.reports(), key=lambda r: r["test"]["order"])
+        rate = fee["candidates"][0]["changes"][0]
+        coupon = next(c for c in cart["candidates"][0]["changes"] if c["name"] == "delivery_config.COUPON")
+        self.assertEqual(rate["name"], "delivery_config.RATE")
+        if hasattr(sys, "monitoring"):
+            self.assertEqual([fee["verdict"], cart["verdict"]], ["observed", "observed"])
+            self.assertEqual(rate["write"]["site"], {"file": "test_why_example.py", "line": 6})
+            self.assertEqual(rate["write"]["fixture"]["name"], "sale")
+            self.assertEqual(rate["read"]["site"], {"file": "checkout.py", "line": 3})
+            self.assertEqual(coupon["write"]["phase"], "teardown")
+            self.assertEqual(coupon["write"]["site"]["line"], 8)
+            self.assertEqual(coupon["read"]["fixture"]["name"], "fresh_cart")
+            self.assertEqual(coupon["read"]["site"]["line"], 11)
+        else:
+            self.assertEqual([fee["verdict"], cart["verdict"]], ["unconfirmed", "unconfirmed"])
+            self.assertFalse(rate["write"])
+            self.assertIsNone(coupon["read"])
+
     def test_constructor_reads_the_inherited_setting_changed_by_an_earlier_test(self):
         self.write("""
             class Settings:

@@ -117,7 +117,7 @@ class Bindings:
         self.stamps = {}
         self.mutable = {}
         self.classes = ()
-        self.functions = ()
+        self.index_signature = ()
 
     def _key_order(self, space):
         names = self.names
@@ -141,7 +141,7 @@ class Bindings:
             self.identities = identities
             stamps = {}
             self.mutable.clear()
-            classes, functions = [], []
+            classes, indexed = [], []
             for key, value in space.items():
                 if type(key) is not str or key in _IGNORED or not key.isidentifier():
                     continue
@@ -156,13 +156,15 @@ class Bindings:
                 else:
                     stamps[resource] = _stamp(value)
                 if cls is types.FunctionType or cls is classmethod or cls is staticmethod:
-                    functions.append(id(value))
+                    indexed.append(id(value))
+                elif kind == "global" and cls is types.ModuleType:
+                    indexed.append((key, id(value)))
                 elif kind == "global" and issubclass(cls, type):
                     owner = _CLASS_DICT(value).get("__module__")
                     if type(owner) is str and owner == prefix:
                         classes.append((key, id(value)))
             self.classes = tuple(classes)
-            self.functions = tuple(functions)
+            self.index_signature = tuple(indexed)
         for key, resource in self.mutable.items():
             value = space[key]
             if type(value) is not _CACHE and len(value) > _MAX_MEMBERS:
@@ -308,11 +310,11 @@ class State:
                 self.limits.add("binding limit")
                 break
             bindings = self.bindings[prefix]
-            classes, functions = bindings.classes, bindings.functions
+            classes, signature = bindings.classes, bindings.index_signature
             stamps = bindings.sample(kind, prefix, space, remaining, self.limits)
             if classes != bindings.classes:
                 self._update_classes(prefix, space, bindings.classes)
-            if functions != bindings.functions:
+            if signature != bindings.index_signature:
                 self.revision += 1
             state[prefix] = stamps
             remaining -= len(stamps)

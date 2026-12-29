@@ -1,6 +1,8 @@
 """Identify simple binding operations in CPython code monitored by Why."""
 
 import dis
+import sys
+from types import ModuleType
 
 _CACHE = bytes([dis.opmap.get("CACHE", 0)])
 _GLOBAL_ATTR = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["LOAD_ATTR"]])
@@ -8,23 +10,39 @@ _GLOBAL_SET = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["STORE_ATTR"]])
 _GLOBAL_DEL = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["DELETE_ATTR"]])
 
 
-def access_flags(func, class_method):
+def _known_module(owner, modules):
+    if type(owner) is not ModuleType:
+        return False
+    name = vars(owner).get("__name__")
+    return owner is sys or (type(name) is str and name in modules)
+
+
+def access_flags(func, class_method, modules):
     """Screen for potential reads and writes without disassembling unused code."""
     code = func.__code__
     opcodes = code.co_code[::2]
     globals_read = dis.opmap["LOAD_GLOBAL"] in opcodes
     writes = dis.opmap["STORE_GLOBAL"] in opcodes or dis.opmap["DELETE_GLOBAL"] in opcodes
     attributes_read = False
+    module_access = False
     if class_method:
         attributes_read = dis.opmap["LOAD_ATTR"] in opcodes
         writes |= dis.opmap["STORE_ATTR"] in opcodes or dis.opmap["DELETE_ATTR"] in opcodes
-    elif globals_read:
+    if globals_read:
         # CPython inserts inline caches between a global load and its attribute access.
         direct = opcodes.replace(_CACHE, b"")
-        attributes_read = _GLOBAL_ATTR in direct
-        if _GLOBAL_SET in direct or _GLOBAL_DEL in direct:
-            writes |= any(type(dict.get(func.__globals__, name)) is type for name in code.co_names)
-    return globals_read, attributes_read, writes
+        attributes_read |= _GLOBAL_ATTR in direct
+        assigns = _GLOBAL_SET in direct or _GLOBAL_DEL in direct
+        if attributes_read or assigns:
+            for name in code.co_names:
+                owner = dict.get(func.__globals__, name)
+                if _known_module(owner, modules):
+                    module_access = True
+                    writes |= assigns
+                    break
+                if assigns and type(owner) is type:
+                    writes = True
+    return globals_read, attributes_read, module_access, writes
 
 
 def _receiver(previous, argument):
@@ -155,7 +173,9 @@ class LinePlan:
                 anchor = None if transfer else op.offset
             if jump and index + 1 < len(instructions):
                 entries.append(instructions[index + 1].offset)
-        if self.destinations or self.fallthrough:
+        if self.destinations or self.fallthrough or any(
+                op.starts_line and op.opname in ("LOAD_ATTR", "STORE_ATTR", "DELETE_ATTR")
+                for op in instructions):
             if _can_share_lines(code, instructions):
                 self.mask = self.events.LINE
                 return {}

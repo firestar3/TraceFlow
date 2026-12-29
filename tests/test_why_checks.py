@@ -327,7 +327,7 @@ class MonitoringTests(unittest.TestCase):
             self.skipTest("monitoring is unavailable")
         key = ("global", __name__ + ".FAILURE")
         code = self.test_code_limit_does_not_stop_recording_when_a_global_is_restored.__code__
-        self.monitor.loads[key] = {id(code)}
+        self.monitor.index.loads[key] = {id(code)}
         with patch("traceflow._why.monitor._MAX_CODES", len(self.monitor.targets)):
             self.state.changes[key] = object()
             self.monitor.begin()
@@ -452,7 +452,7 @@ class MonitoringTests(unittest.TestCase):
 
         self.monitor.active = False
         self.state.advance(RecordedTest("first reader", {}), self.monitor.writes)
-        with patch.object(self.monitor, "_readers", wraps=self.monitor._readers) as lookup:
+        with patch.object(self.monitor.index, "readers", wraps=self.monitor.index.readers) as lookup:
             self.monitor.begin()
             lookup.assert_not_called()
         self.assertFalse(self.monitor.reads)
