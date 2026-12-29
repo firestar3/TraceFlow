@@ -321,6 +321,32 @@ class MonitoringTests(unittest.TestCase):
                 self.assertEqual(set(self.monitor.reads), {key})
                 self.monitor.active = False
 
+    def test_environment_read_loop_stops_only_after_all_changes_are_accounted_for(self):
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+        first = "env", "TF_FIRST_RATE"
+        second = "env", "TF_LAST_RATE"
+        self.state.changes = {first: object(), second: object()}
+        with patch.dict(os.environ, {first[1]: "10", second[1]: "15"}):
+            for phase in ("call", "setup"):
+                self.monitor.begin()
+                self.monitor.phase = phase
+                for _ in range(128):
+                    os.getenv(first[1])
+                self.assertEqual(set(self.monitor.reads), {first})
+                self.assertEqual(self.monitor.reads[first]["phase"], phase)
+                self.assertEqual(os.getenv(second[1]), "15")
+                for _ in range(128):
+                    os.getenv(first[1])
+                self.assertEqual(set(self.monitor.reads), {first, second})
+                events = sys.monitoring.get_local_events(self.monitor.tool, self.monitor.get)
+                self.assertEqual(events, 0)
+                self.monitor.phase = "teardown"
+                os.environ[first[1]] = "12"
+                self.assertEqual(self.monitor.writes[first]["phase"], "teardown")
+                self.monitor.active = False
+
     def test_code_limit_does_not_stop_recording_when_a_global_is_restored(self):
         self.monitor.install()
         if self.monitor.tool is None:

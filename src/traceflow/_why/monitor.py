@@ -19,12 +19,13 @@ _MAX_EVENTS = 256
 _MAX_CODES = 4096
 _REPEATS_BEFORE_DISABLE = 2
 _WRITER_REPEATS_BEFORE_DISABLE = 64
+_ENV_REPEATS_BEFORE_DISABLE = 8
 
 
 def _event(callback):
     @wraps(callback)
     def capture(self, code, offset, *args):
-        if not self.active or (code is self.get and not self.pending_env):
+        if not self.active:
             return
         # A callback exception would otherwise escape inside the user's code.
         try:
@@ -308,6 +309,7 @@ class Monitor:
             to_enable = self._select_readers(changed)
             to_enable.update(self.rearm & self.watching)
         self.pending_env = self.planned_env.copy()
+        self.env_repeats = _ENV_REPEATS_BEFORE_DISABLE
         if bool(self.pending_env) != (id(self.get) in self.targets):
             self._target(self.get, self.api.events.PY_START if self.pending_env else 0)
         self.unread = self.planned_readers.copy()
@@ -387,7 +389,7 @@ class Monitor:
             frame = frame.f_back
             line = None
 
-    def _environment(self, frame, code, offset, unused):
+    def _environment(self, frame, code):
         args = frame.f_locals
         name = args.get("key")
         if type(name) is bytes:
@@ -405,11 +407,22 @@ class Monitor:
         if key in self.reads or key in self.writes:
             self.pending_env.discard(name)
 
-    @_event
-    def _start(self, frame, code, offset, args):
-        if code is self.get:
-            return self._environment(frame, code, offset, args)
-        self._instructions(id(code), self._other_tools(), entering=True)
+    def _start(self, code, offset):
+        if not self.active:
+            return
+        try:
+            if threading.get_ident() != self.thread:
+                return
+            if code is not self.get:
+                self._instructions(id(code), self._other_tools(), entering=True)
+            elif self.pending_env:
+                self._environment(sys._getframe(1), code)
+            else:
+                self.env_repeats -= 1
+                if not self.env_repeats:
+                    self._target(code, 0)
+        except Exception:  # noqa: BLE001
+            self.state.limits.add("monitoring event skipped")
 
     @_event
     def _return(self, frame, code, offset, args):
@@ -419,7 +432,7 @@ class Monitor:
             if self.unread:
                 self._instruction(code, offset, frame)
             return self.api.DISABLE
-        return self._environment(frame, code, offset, args)
+        return self._environment(frame, code)
 
     @_event
     def _memory(self, frame, code, offset, args):
