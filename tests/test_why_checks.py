@@ -44,6 +44,29 @@ def extra_charge(express):
     )
 
 
+def selected_charge(express, regular):
+    return (
+        express and (
+            RATE if regular
+            else SURCHARGE
+        )
+    )
+
+
+def charge_items(express):
+    yield (
+        express
+        and SURCHARGE
+    )
+
+
+def repeated_rate():
+    return (
+        RATE
+        + RATE
+    )
+
+
 class Settings:
     flag = False
     regular = False
@@ -652,7 +675,7 @@ class MonitoringTests(unittest.TestCase):
             expected = {("global", m.__name__ + ".FAILURE") for m in (first, second)}
             self.assertEqual(set(self.monitor.reads), expected)
 
-    def track_prices_with_coverage(self, func):
+    def track_prices_with_coverage(self, func, on_line=None, warm_up=None):
         api = sys.monitoring
         if any(api.get_tool(i) is not None for i in (3, 4)):
             self.skipTest("requires two free monitoring slots")
@@ -660,6 +683,8 @@ class MonitoringTests(unittest.TestCase):
 
         def cover(code, line):
             lines.append(line)
+            if on_line:
+                return on_line(line)
             return api.DISABLE
 
         api.use_tool_id(3, "line coverage")
@@ -668,6 +693,8 @@ class MonitoringTests(unittest.TestCase):
         self.addCleanup(api.register_callback, 3, api.events.LINE, None)
         api.set_local_events(3, func.__code__, api.events.LINE)
         self.addCleanup(api.set_local_events, 3, func.__code__, 0)
+        if warm_up:
+            warm_up()
         self.monitor.install()
         prices = patch.multiple(sys.modules[__name__], RATE=10, SURCHARGE=20)
         prices.start()
@@ -699,6 +726,111 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(set(self.monitor.reads), {("global", __name__ + ".RATE")})
         self.assertEqual(choose_rate(False), 21)
         self.assertIn(("global", __name__ + ".SURCHARGE"), self.monitor.reads)
+
+    def test_existing_line_coverage_keeps_the_first_short_circuit_read(self):
+        lines = self.track_prices_with_coverage(extra_charge)
+        surcharge = ("global", __name__ + ".SURCHARGE")
+        line = extra_charge.__code__.co_firstlineno + 3
+        for _ in range(2):
+            for _ in range(12):
+                self.assertFalse(extra_charge(False))
+            self.assertFalse(self.monitor.reads)
+            self.assertEqual(extra_charge(True), 20)
+            self.assertEqual(self.monitor.reads[surcharge]["site"]["line"], line)
+            self.monitor.active = False
+            self.monitor.begin()
+        self.assertEqual(lines.count(line), 1)
+        self.assertFalse(self.state.limits)
+
+    def test_nested_branch_keeps_lines_already_disabled_by_coverage(self):
+        lines = self.track_prices_with_coverage(selected_charge, warm_up=lambda: selected_charge(False, False))
+        first = selected_charge.__code__.co_firstlineno
+        for _ in range(10):
+            self.assertFalse(selected_charge(False, False))
+        self.assertFalse(self.monitor.reads)
+        self.assertEqual(selected_charge(True, True), 10)
+        self.assertEqual(set(self.monitor.reads), {("global", __name__ + ".RATE")})
+        self.assertEqual(selected_charge(True, False), 20)
+        self.assertEqual(self.monitor.reads["global", __name__ + ".SURCHARGE"]["site"]["line"], first + 4)
+        self.assertEqual(lines.count(first + 2), 1)
+        self.assertEqual(lines.count(first + 4), 1)
+
+    def test_coverage_interruption_does_not_count_an_unexecuted_read(self):
+        line = extra_charge.__code__.co_firstlineno + 3
+
+        def interrupt_once(number):
+            if number == line and lines.count(line) == 1:
+                raise ValueError("stopped before the read")
+            return sys.monitoring.DISABLE
+
+        lines = self.track_prices_with_coverage(extra_charge, on_line=interrupt_once)
+        with self.assertRaisesRegex(ValueError, "stopped before the read"):
+            extra_charge(True)
+        self.assertFalse(self.monitor.reads)
+        self.assertFalse(extra_charge(False))
+        self.assertFalse(self.monitor.reads)
+        self.assertEqual(extra_charge(True), 20)
+        self.assertEqual(self.monitor.reads["global", __name__ + ".SURCHARGE"]["site"]["line"], line)
+        self.assertFalse(self.state.limits)
+
+    def test_generator_only_records_the_branch_that_reaches_yield(self):
+        self.track_prices_with_coverage(charge_items)
+        self.assertEqual(list(charge_items(False)), [False])
+        self.assertFalse(self.monitor.reads)
+        self.assertEqual(list(charge_items(True)), [20])
+        site = self.monitor.reads["global", __name__ + ".SURCHARGE"]["site"]
+        self.assertEqual(site["line"], charge_items.__code__.co_firstlineno + 3)
+
+    def test_first_of_two_reads_survives_selective_line_coverage(self):
+        first = repeated_rate.__code__.co_firstlineno + 2
+
+        def cover_once(line):
+            if line == first:
+                return sys.monitoring.DISABLE
+
+        self.track_prices_with_coverage(repeated_rate, on_line=cover_once)
+        self.assertEqual(repeated_rate(), 20)
+        self.assertEqual(self.monitor.reads["global", __name__ + ".RATE"]["site"]["line"], first)
+
+    def test_single_line_reader_preserves_the_coverage_stream(self):
+        with patch.object(sys.modules[__name__], "price", lambda: RATE):
+            control = types.FunctionType(price.__code__.replace(), globals())
+            lines = self.track_prices_with_coverage(price)
+            api = sys.monitoring
+            api.set_local_events(3, control.__code__, api.events.LINE)
+            self.addCleanup(api.set_local_events, 3, control.__code__, 0)
+            self.assertEqual((control(), control()), (10, 10))
+            self.assertNotIn(("global", __name__ + ".RATE"), self.monitor.reads)
+            expected = lines.copy()
+            lines.clear()
+            self.assertEqual(price(), 10)
+            self.assertEqual(price(), 10)
+            first = price.__code__.co_firstlineno
+            self.assertEqual(self.monitor.reads["global", __name__ + ".RATE"]["site"]["line"], first)
+            self.assertEqual(lines, expected)
+
+    def test_cached_source_location_keeps_each_tests_phase_and_fixture(self):
+        self.track_prices_with_coverage(price)
+        rate = ("global", __name__ + ".RATE")
+        self.monitor.fixture = "catalog"
+        self.assertEqual(price(False), 10)
+        setup = self.monitor.reads[rate]
+        self.monitor.active = False
+        self.monitor.begin()
+        self.monitor.phase = "call"
+        self.assertEqual(price(False), 10)
+        call = self.monitor.reads[rate]
+        self.assertEqual(setup["phase"], "setup")
+        self.assertEqual(setup["fixture"], "catalog")
+        self.assertEqual(call["phase"], "call")
+        self.assertNotIn("fixture", call)
+        self.assertEqual(call["site"], setup["site"])
+        self.assertIsNot(call["site"], setup["site"])
+
+    def test_coverage_installed_inside_an_active_reader(self):
+        self.track_prices_with_coverage(self.test_coverage_installed_inside_an_active_reader)
+        self.assertEqual(RATE, 10)
+        self.assertIn(("global", __name__ + ".RATE"), self.monitor.reads)
 
     def test_line_coverage_preserves_multiline_read_locations(self):
         self.track_prices_with_coverage(total_price)

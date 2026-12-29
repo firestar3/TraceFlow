@@ -43,47 +43,149 @@ def _receiver(previous, argument):
     return None
 
 
-def _line_witnesses(instructions):
-    """Recover global reads hidden by line coverage only on an unbroken path."""
-    jumps = {}
-    for op in instructions:
-        if op.opcode in dis.hasjrel:
-            jumps.setdefault(op.argval, set()).add(op.positions.lineno)
-    witnesses = {}
-    pending = []
-    after_resume = False
-    for op in instructions:
-        masked = after_resume or op.starts_line
-        after_resume = op.opname == "RESUME"
-        if op.is_jump_target or after_resume:
-            pending.clear()
-            masked = masked or jumps.get(op.offset) != {op.positions.lineno}
-        if pending and (not masked or op.opname in ("RETURN_VALUE", "RETURN_CONST")):
-            witnesses[op.offset] = pending
-            pending = []
-        if masked and op.opname == "LOAD_GLOBAL" and op.positions.lineno is not None:
-            pending.append((op.argval, op.positions.lineno))
-    return witnesses
+_EXITS = ("RETURN_VALUE", "RETURN_CONST", "YIELD_VALUE", "RAISE_VARARGS", "RERAISE")
+_JUMPS = ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
 
 
-def operations(code, argument, line_events=False):
+def _can_share_lines(code, instructions):
+    """Subscribing to LINE can wake up sites a coverage tool has already disabled."""
+    if code.co_exceptiontable:
+        return False
+    required = set()
+    resumed = False
+    for op in instructions:
+        if op.opname in ("EXTENDED_ARG", "RETURN_GENERATOR"):
+            return False
+        if op.opname != "RESUME" and (resumed or op.starts_line or op.is_jump_target):
+            required.add(op.offset)
+        resumed = op.opname == "RESUME"
+    try:
+        for op in dis.get_instructions(code, adaptive=True):
+            if op.offset in required:
+                if op.opname != "INSTRUMENTED_LINE":
+                    return False
+                required.remove(op.offset)
+    except (IndexError, KeyError, ValueError):
+        return False
+    return not required
+
+
+class LinePlan:
+    """Find proof of a global load when a one-shot LINE callback hides its instruction."""
+
+    def __init__(self, events, branches):
+        self.events = events
+        self.branches = branches
+        self.mask = 0
+        self.destinations = {}
+        self.fallthrough = {}
+        self.paired_branches = set()
+
+    def _segment(self, anchor, entries, pending, end):
+        """Reads before a join need evidence of which path reached it."""
+        reads = tuple(op for op in pending if op.offset < entries[-1])
+        if not reads:
+            return
+        if anchor is not None:
+            self.fallthrough[anchor] = (anchor, end, reads)
+        for start in entries:
+            if start > reads[-1].offset:
+                break
+            self.destinations[start] = (start, end, reads)
+
+    def _branches(self, instructions):
+        for op, following in zip(instructions, instructions[1:]):
+            if op.opcode not in dis.hasjrel and op.opname != "NOT_TAKEN":
+                continue
+            if op.opname in _JUMPS:
+                if op.argval in self.destinations:
+                    self.mask |= self.events.JUMP
+            elif op.argval in self.destinations or following.offset in self.destinations:
+                self.mask |= self.branches
+                if not hasattr(self.events, "BRANCH_LEFT"):
+                    self.paired_branches.add(op.offset)
+
+    def witnesses(self, code, instructions):
+        """Recover global reads hidden by line coverage only on an unbroken path."""
+        jumps = {}
+        for op in instructions:
+            if op.opcode in dis.hasjrel:
+                jumps.setdefault(op.argval, set()).add(op.positions.lineno)
+        witnesses = {}
+        pending = []
+        entries = []
+        anchor = None
+        first_lines = {}
+        resumed = False
+        for index, op in enumerate(instructions):
+            masked = resumed or op.starts_line
+            resumed = op.opname == "RESUME"
+            if resumed or op.is_jump_target:
+                first_lines.clear()
+            if resumed:
+                pending.clear()
+                entries.clear()
+                anchor = None
+                continue
+            if op.is_jump_target:
+                if not entries or entries[-1] != op.offset:
+                    entries.append(op.offset)
+                masked = masked or jumps.get(op.offset) != {op.positions.lineno}
+            if masked and op.opname == "LOAD_GLOBAL" and op.positions.lineno is not None:
+                if op.argval in first_lines:
+                    witnesses[op.offset] = ((op.argval, first_lines[op.argval]),)
+                else:
+                    first_lines[op.argval] = op.positions.lineno
+                pending.append(op)
+            jump = op.opcode in dis.hasjrel or op.opname == "NOT_TAKEN"
+            transfer = jump or op.opname in _EXITS
+            if not masked or transfer:
+                if pending:
+                    if entries:
+                        self._segment(anchor, entries, pending, op.offset)
+                    if first_lines:
+                        witnesses[op.offset] = tuple(first_lines.items())
+                    if op.opname == "YIELD_VALUE":
+                        self.mask |= self.events.PY_YIELD
+                    elif op.opname in ("RETURN_VALUE", "RETURN_CONST"):
+                        self.mask |= self.events.PY_RETURN
+                entries.clear()
+                first_lines.clear()
+                pending.clear()
+                anchor = None if transfer else op.offset
+            if jump and index + 1 < len(instructions):
+                entries.append(instructions[index + 1].offset)
+        if self.destinations or self.fallthrough:
+            if _can_share_lines(code, instructions):
+                self.mask = self.events.LINE
+                return {}
+            if self.destinations:
+                self._branches(instructions)
+        return witnesses
+
+
+def operations(code, argument, filename, plan=None):
     """Map instruction offsets to reads and writes with a known receiver."""
     instructions = dis.get_instructions(code)
-    if line_events:
+    if plan is not None:
         instructions = list(instructions)
-        witnesses = _line_witnesses(instructions)
+        witnesses = plan.witnesses(code, instructions)
     events = {}
+    first_line = code.co_firstlineno
     previous = None
     for op in instructions:
-        prior = witnesses.get(op.offset) if line_events else None
+        prior = witnesses.get(op.offset) if plan is not None else None
+        line_offset = op.positions.lineno
+        if line_offset is not None:
+            line_offset -= first_line
         if op.opname in ("LOAD_GLOBAL", "STORE_GLOBAL", "DELETE_GLOBAL"):
-            events[op.offset] = op.opname == "LOAD_GLOBAL", op.argval, None, prior
+            events[op.offset] = op.opname == "LOAD_GLOBAL", op.argval, None, prior, filename, line_offset
         elif op.opname in ("LOAD_ATTR", "STORE_ATTR", "DELETE_ATTR") and previous is not None:
             # At a jump target the receiver could have come from a different branch.
             receiver = None if op.is_jump_target else _receiver(previous, argument)
             if receiver:
-                events[op.offset] = op.opname == "LOAD_ATTR", op.argval, receiver, prior
+                events[op.offset] = op.opname == "LOAD_ATTR", op.argval, receiver, prior, filename, line_offset
         if prior is not None and op.offset not in events:
-            events[op.offset] = True, None, None, prior
+            events[op.offset] = True, None, None, prior, filename, line_offset
         previous = op
     return events
