@@ -55,6 +55,7 @@ class Monitor:
         self.callbacks = {}
         self.operations = {}
         self.line_plans = {}
+        self.line_tools = {}
         self.pending_paths = {}
         self.skipped_edge = None
         self.covered_calls = set()
@@ -137,6 +138,7 @@ class Monitor:
         self.operations.clear()
         self.skipped_edge = None
         self.line_plans.clear()
+        self.line_tools.clear()
         self.pending_paths.clear()
         self.covered_calls.clear()
         self.running_codes = None
@@ -185,6 +187,24 @@ class Monitor:
     def _other_tools(self):
         return [i for i in range(6) if i != self.tool and self.api.get_tool(i) is not None]
 
+    def capture_limits(self):
+        """Check for late listeners only when a failure needs a report."""
+        limits = set(self.state.limits)
+        peers = self._other_tools() if self.tool is not None else ()
+        if not peers:
+            return limits
+        events = self.api.events
+        watched = self.watching | self.rearm | self.stores
+        for tool in peers:
+            shared = self.api.get_events(tool)
+            for key in watched:
+                mask = shared | self.api.get_local_events(tool, self.codes[key])
+                if mask & events.INSTRUCTION:
+                    limits.add("instruction events busy")
+                if mask & events.LINE and not self.line_tools.get(key, 0) & (1 << tool):
+                    limits.add("late line coverage may hide source locations")
+        return limits
+
     def _already_running(self, key):
         """A function on the stack won't send another PY_START for this call."""
         if self.running_codes is None:
@@ -198,16 +218,21 @@ class Monitor:
                 self.running_codes = self.codes.keys()
         return key in self.running_codes
 
+    def _can_defer(self, key):
+        """PY_START can repeat a coverage event for a body on the def line."""
+        code = self.codes[key]
+        if code.co_flags & _SUSPENDABLE:
+            return False
+        lines = code.co_lines()
+        first = next(lines, None)
+        return (first and first[1] == 2 and next(lines, first)[2] != code.co_firstlineno
+                and not self._already_running(key))
+
     def _covered_events(self, key, entering):
-        """Defer disassembly until entry unless PY_START changes which lines a peer sees."""
         code = self.codes[key]
         events = self.api.events
-        if not entering and key not in self.line_plans and not code.co_flags & _SUSPENDABLE:
-            lines = code.co_lines()
-            first = next(lines, None)
-            separate_body = first and first[1] == 2 and next(lines, first)[2] != code.co_firstlineno
-            if separate_body and not self._already_running(key):
-                return events.PY_START
+        if not entering and key not in self.line_plans and self._can_defer(key):
+            return events.PY_START
         plan = self.line_plans.get(key)
         if plan is None:
             plan = LinePlan(events, self.branch_events)
@@ -222,8 +247,14 @@ class Monitor:
         """Choose local events without reactivating lines another tool has disabled."""
         events = self.api.events
         other = 0
+        lines = 0
         for tool in peers:
-            other |= self.api.get_events(tool) | self.api.get_local_events(tool, self.codes[key])
+            active = self.api.get_events(tool) | self.api.get_local_events(tool, self.codes[key])
+            other |= active
+            if active & (events.LINE | events.PY_START):
+                lines |= 1 << tool
+        if lines:
+            self.line_tools[key] = lines
         if other & events.INSTRUCTION:
             self.state.limits.add("instruction events busy")
             return 0
@@ -242,6 +273,8 @@ class Monitor:
     def _instructions(self, key, peers, entering=False):
         """Request PY_START only during setup so a second line tool cannot mask instructions."""
         events = self.api.events
+        if self.line_tools:
+            self.line_tools.pop(key, None)
         mask = self._shared_events(key, peers, entering) if peers else events.INSTRUCTION
         if not mask:
             return False
@@ -287,6 +320,7 @@ class Monitor:
                 and not self.planned_changes and not self.pending_writers):
             self.active = True
             return
+        self.skipped_edge = None
         self.repeat_writer = None
         self.last_offsets.clear()
         # A read cannot connect two tests until a change has survived teardown.
@@ -301,7 +335,7 @@ class Monitor:
             if not current & self.read_events:
                 continue
             code = self.codes[key]
-            if code.co_flags & _SUSPENDABLE or self._already_running(key):
+            if not self._can_defer(key):
                 self._retry(key, self.read_events)
             else:
                 self._target(code, (current & ~self.read_events) | self.api.events.PY_START)
@@ -392,6 +426,7 @@ class Monitor:
                 if bindings and pending:
                     if len(bindings) == 1:
                         del self.unread[name]
+                        self.skipped_edge = None
                     else:
                         if bindings is self.planned_readers[name]:
                             bindings = bindings.copy()
@@ -608,24 +643,32 @@ class Monitor:
             key = id(code)
             plan = self.line_plans[key]
             path = plan.destinations.get(destination)
-            if not path and offset in plan.paired_branches and key not in self.pending_paths:
-                self.skipped_edge = code, offset, destination
-                return
             if key in self.pending_paths:
                 self._confirm(sys._getframe(1), key, offset)
             if path:
                 self._arm(code, sys._getframe(1), path)
-            if path or offset not in plan.paired_branches:
-                return self.api.DISABLE
+            elif offset in plan.paired_branches:
+                if self._path_needed(plan.paired_branches[offset]):
+                    self.skipped_edge = code, offset, destination
+                    return
+                self.covered_calls.add(key)
+            return self.api.DISABLE
         except Exception:  # noqa: BLE001
             self.state.limits.add("monitoring event skipped")
+
+    def _path_needed(self, path):
+        if self.unread:
+            start, _, reads = path
+            for op in reads:
+                if op.offset >= start and op.argval in self.unread:
+                    return True
+        return False
 
     def _arm(self, code, frame, path):
         """Restore the next instruction or exit as a witness without retaining the caller."""
         key = id(code)
         self.covered_calls.add(key)
-        start, _, reads = path
-        if not self.unread or not any(op.offset >= start and op.argval in self.unread for op in reads):
+        if not self._path_needed(path):
             return
         self.pending_paths[key] = id(frame), path
         self._retry(key, self.confirm_events)

@@ -316,6 +316,40 @@ class WhyTests(unittest.TestCase):
             self.assertEqual(report["verdict"], "unconfirmed")
             self.assertIsNone(change["read"])
 
+    @unittest.skipUnless(hasattr(sys, "monitoring"), "local events need CPython 3.12+")
+    def test_late_coverage_warning_ends_when_the_collector_detaches(self):
+        self.write("""\
+            from sys import monitoring
+            RATE = 5
+
+            def fee(express):
+                return RATE if express else 0
+
+            def test_seed():
+                global RATE
+                RATE = 10
+
+            def test_covered(request):
+                assert fee(False) == 0
+                def stop():
+                    monitoring.set_local_events(2, fee.__code__, 0)
+                    monitoring.register_callback(2, monitoring.events.LINE, None)
+                    monitoring.free_tool_id(2)
+                monitoring.use_tool_id(2, "late collector")
+                request.addfinalizer(stop)
+                monitoring.register_callback(2, monitoring.events.LINE, lambda *_: monitoring.DISABLE)
+                monitoring.set_local_events(2, fee.__code__, monitoring.events.LINE)
+                assert fee(True) == 5
+
+            def test_next():
+                assert fee(True) == 5
+        """)
+        self.run_tests()
+        covered, following = sorted(self.reports(), key=lambda report: report["test"]["order"])
+        warning = "late line coverage may hide source locations"
+        self.assertIn(warning, covered["limits"])
+        self.assertNotIn(warning, following["limits"])
+
     def test_import_alias_links_fixture_and_client_across_files(self):
         self.write("RATE = 5\nCOUPON = 0\n", "delivery_config.py")
         self.write("""\

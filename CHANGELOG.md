@@ -23,9 +23,11 @@
   It can stop watching repeated reads while still recording later writes,
   including when a different setting remains unread.
 - Why can recover conditional reads under coverage on CPython 3.12 through
-  3.14, including after coverage restarts or a generator resumes. It skips
-  functions whose instruction events another tool already owns and reports
-  the limit. Boundary comparisons continue on all supported versions.
+  3.14, including after coverage restarts or a generator resumes. On 3.12
+  and 3.13, it can stop checking a skipped branch once a different helper
+  has read the setting. Reports flag conflicting instruction listeners
+  and late coverage that may hide source locations. Boundary comparisons
+  continue on all supported versions.
 
 ### Profile and compare runs
 

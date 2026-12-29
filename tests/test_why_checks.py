@@ -944,6 +944,44 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(self.monitor.reads["global", __name__ + ".SURCHARGE"]["site"]["line"], line)
         self.assertFalse(self.state.limits)
 
+    def test_skipped_branch_retires_when_another_helper_reads_the_setting(self):
+        self.track_prices_with_coverage(adjusted_charge, warm_up=lambda: adjusted_charge(False))
+        key = ("global", __name__ + ".SURCHARGE")
+        self.assertEqual(adjusted_charge(False), 2)
+        self.assertNotIn(key, self.monitor.reads)
+        self.assertEqual(surcharge(), 20)
+        for _ in range(128):
+            self.assertEqual(adjusted_charge(False), 2)
+        self.assertIsNone(self.monitor.skipped_edge)
+        self.assertIn("RATE", self.monitor.unread)
+        self.assertEqual(self.monitor.reads[key]["site"]["line"], surcharge.__code__.co_firstlineno + 2)
+        self.restart_coverage(adjusted_charge)
+        self.assertEqual(adjusted_charge(True), 20)
+        self.assertEqual(self.monitor.reads[key]["site"]["line"], adjusted_charge.__code__.co_firstlineno + 3)
+
+    def test_rearming_an_inline_body_preserves_one_shot_coverage(self):
+        with patch.object(sys.modules[__name__], "adjusted_charge",
+                          lambda express: ((2 if not express
+                                            else SURCHARGE)
+                                           or 3)):
+            control = types.FunctionType(adjusted_charge.__code__.replace(), globals())
+            lines = self.track_prices_with_coverage(adjusted_charge, control,
+                                                    warm_up=lambda: adjusted_charge(False))
+            warm = lines.copy()
+            lines.clear()
+            for express in (False, False, True, False, True):
+                control(express)
+            expected = lines.copy()
+            lines[:] = warm
+            for express in (False, True, False, True):
+                self.monitor.active = False
+                self.monitor.begin()
+                if not express:
+                    self.assertEqual(surcharge(), 20)
+                self.assertEqual(adjusted_charge(express), 20 if express else 2)
+                self.assertIn(("global", __name__ + ".SURCHARGE"), self.monitor.reads)
+            self.assertEqual(lines, expected)
+
     def test_generator_only_records_the_branch_that_reaches_yield(self):
         lines = self.track_prices_with_coverage(charge_items)
         charges = charge_items([False, True, False, True])
@@ -1055,6 +1093,16 @@ class MonitoringTests(unittest.TestCase):
         line = price.__code__.co_firstlineno
         self.assertEqual(first, [line + 1, line + 3, line + 2])
         self.assertEqual(second, first)
+        self.assertFalse(self.monitor.capture_limits())
+
+    def test_late_instruction_conflict_is_scoped_to_the_current_report(self):
+        api = sys.monitoring
+        self.track_prices_with_coverage(price)
+        self.assertEqual(price(False), 10)
+        api.set_local_events(3, price.__code__, api.events.INSTRUCTION)
+        self.assertIn("instruction events busy", self.monitor.capture_limits())
+        api.set_local_events(3, price.__code__, 0)
+        self.assertFalse(self.monitor.capture_limits())
 
     def test_coverage_on_entry_preserves_a_short_circuit_read(self):
         lines = self.track_lines_on_entry(extra_charge)

@@ -243,9 +243,13 @@ Module filters do not turn off process state tracking.
   If another tool already watches instructions in a function, Why reports
   `instruction events busy` and skips instruction tracking for that function.
   State comparisons still run. Why retries on later tests when the function
-  needs tracking. A tool that starts watching instructions after Why has
-  begun monitoring a function can interrupt source tracking without a warning.
-  Run the two tools separately if you need the exact read and write locations.
+  needs tracking. When a test fails, Why checks for tools that started
+  watching a function after recording began. If it detects a new line
+  collector, the report warns that late coverage may hide source locations.
+  The first read Why sees can then be a later use of the setting. A tool
+  that already detached or reused a monitoring slot can go undetected.
+  Start coverage before running the tests or run the tools separately
+  when you need the exact read and write locations.
   On CPython 3.12 through 3.14, a coverage tool can hide the first global
   read on a line when it stops counting that line. Consider a multiline
   `enabled and DISCOUNT` expression. If `enabled` is false, Why leaves
@@ -255,8 +259,9 @@ Module filters do not turn off process state tracking.
   Why checks for the first read again, even when the next test resumes
   a generator that started in the previous test.
   On CPython 3.12 and 3.13, Why may need to check the branch on every
-  call while it waits for that first read. If this slows down a tight
-  loop under coverage, run Why and coverage separately.
+  call while it waits for that first read. If another helper reads
+  `DISCOUNT` first, Why can stop checking that branch even when other
+  settings are still pending. A later test gets its own first read.
 - **Imported settings** can have source locations across modules. If
   a fixture assigns `cfg.rate = 0` and another file reads `settings.rate`,
   Why checks that the two names refer to the same tracked module. Include

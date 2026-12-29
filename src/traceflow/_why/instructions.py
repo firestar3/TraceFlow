@@ -99,7 +99,7 @@ class LinePlan:
         self.mask = 0
         self.destinations = {}
         self.fallthrough = {}
-        self.paired_branches = set()
+        self.paired_branches = {}
 
     def _segment(self, anchor, entries, pending, end):
         """Reads before a join need evidence of which path reached it."""
@@ -123,7 +123,9 @@ class LinePlan:
             elif op.argval in self.destinations or following.offset in self.destinations:
                 self.mask |= self.branches
                 if not hasattr(self.events, "BRANCH_LEFT"):
-                    self.paired_branches.add(op.offset)
+                    self.paired_branches[op.offset] = (
+                        self.destinations.get(op.argval) or self.destinations[following.offset]
+                    )
 
     def witnesses(self, code, instructions):
         """Recover global reads hidden by line coverage only on an unbroken path."""

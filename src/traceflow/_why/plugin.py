@@ -163,7 +163,7 @@ class Why:
     def _failure(self, failure, names):
         groups = self.state.candidates(self.monitor.reads, self.current, names)
         observed = any(r["read"] for _, resources in groups for r in resources)
-        limits = set(self.state.limits)
+        limits = self.monitor.capture_limits()
         if len(groups) > _MAX_CANDIDATES:
             limits.add("candidate limit")
         candidates, suspects = [], []
