@@ -8,6 +8,7 @@ import types
 import weakref
 from dataclasses import dataclass
 from itertools import islice
+from operator import is_
 
 from .model import printable
 
@@ -111,17 +112,30 @@ class Bindings:
     """Reuse stamps for untouched bindings. Mutable members still need a sample."""
 
     def __init__(self):
+        self.names = ()
         self.identities = None
         self.stamps = {}
         self.mutable = {}
         self.classes = ()
         self.functions = ()
 
+    def _key_order(self, space):
+        names = self.names
+        if names is not None:
+            if len(names) == len(space) and all(map(is_, names, space)):
+                return names
+            names = tuple(space)
+            if all(type(key) is str and key.isidentifier() for key in names):
+                self.names = names
+                return names
+            self.names = None
+        return list(map(id, space))
+
     def sample(self, kind, prefix, space, remaining, limits):
         if len(space) > _MAX_BINDINGS:
             space = dict(islice(space.items(), _MAX_BINDINGS))
             limits.add("binding limit")
-        identities = (list(map(id, space)), list(map(id, space.values())), min(remaining, len(space)))
+        identities = (self._key_order(space), list(map(id, space.values())), min(remaining, len(space)))
         stamps = self.stamps
         if identities != self.identities:
             self.identities = identities
@@ -166,7 +180,7 @@ class Bindings:
 def _differences(previous, current):
     for prefix in previous.keys() | current.keys():
         old, new = previous.get(prefix, {}), current.get(prefix, {})
-        if old == new:
+        if old is new or old == new:
             continue
         for key in old.keys() | new.keys():
             before, after = old.get(key, _MISSING), new.get(key, _MISSING)
@@ -322,8 +336,9 @@ class State:
         return key[0]
 
     def advance(self, test, writes):
-        written_classes = {
-            key: self.namespaces.get(key[1].rpartition(".")[0]) for key in writes if key[0] == "class"
+        written_namespaces = {
+            key: self.namespaces.get(key[1].rpartition(".")[0])
+            for key in writes if key[0] in ("global", "class")
         }
         self._refresh_modules()
         new = ()
@@ -349,7 +364,7 @@ class State:
                 continue
             action = "added" if before is _MISSING else "removed" if after is _MISSING else "changed"
             site = writes.get(key, {})
-            if key in written_classes and written_classes[key] is not self.namespaces.get(prefix):
+            if key in written_namespaces and written_namespaces[key] is not self.namespaces.get(prefix):
                 site = {}
             self.changes[key] = Change(test, key, self._kind(key, after), action, site)
             recorded = True
