@@ -52,9 +52,13 @@ to search earlier tests. Only enable verification where tests are safe to repeat
   changed settings. It can skip repeated reads on one branch while waiting
   for a setting on another. If another tool already watches instructions
   in a function, Why leaves those events to that tool and reports the limit.
-- Why keeps source locations for more multiline expressions under coverage
-  on CPython 3.12 through 3.14. A second line collector can start on function
-  entry without hiding Why’s instruction events.
+- On CPython 3.12 through 3.14, Why can show where a conditional
+  expression first read a changed global, even if coverage started in an
+  earlier test. Why also tracks the first read after coverage restarts,
+  including inside a generator or coroutine that resumes in a later test.
+- Why can skip repeated reads in a busy helper while still recording a
+  later write. It reuses the list of environment variables to watch when
+  the same settings stay changed across tests.
 - `watch` accepts partials and callable instances without a `__name__`, including
   async callables. Variable tracking ignores non-string keys in `locals()`.
 - Source builds use Flit Core to declare the MIT license in package metadata

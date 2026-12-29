@@ -44,7 +44,9 @@ Both tests should pass. Why leaves the first report in place.
 
 ## Find a failing order
 
-Install TraceFlow 2.1 or later with `python -m pip install --upgrade "traceflow-py[pytest]"`.
+Shuffle and bisect require TraceFlow 2.1 or later. To try them from this
+checkout, run `python -m pip install -e ".[pytest]"` in a virtual environment.
+
 Add `--traceflow-shuffle=auto` to try another order. To
 repeat a run, pass the printed seed with the same test selection.
 
@@ -174,22 +176,27 @@ Module filters do not turn off process state tracking.
   begun monitoring a function can interrupt source tracking without a warning.
   Run the two tools separately if you need the exact read and write locations.
   On CPython 3.12 through 3.14, a coverage tool can hide the first global
-  read on a line when it stops counting that line. When coverage starts
-  on function entry, Why can observe the read directly. If coverage was
-  already tracking the function, Why uses later instructions or the return
-  to confirm reads and keep their original line numbers. A read can still
-  be missing where two branches join, such as the second operand of
-  `enabled and DISCOUNT`. Run without coverage to check those locations.
+  read on a line when it stops counting that line. Consider a multiline
+  `enabled and DISCOUNT` expression. If `enabled` is false, Why leaves
+  `DISCOUNT` unread. If the read runs but coverage hides it, Why can use
+  a later instruction, return or yield on the same path to confirm the
+  read and report its original line. If coverage restarts between tests,
+  Why checks for the first read again, even when the next test resumes
+  a generator that started in the previous test.
+  On CPython 3.12 and 3.13, Why may need to check the branch on every
+  call while it waits for that first read. If this slows down a tight
+  loop under coverage, run Why and coverage separately.
 - **Repeated reads** keep the first observed location for each changed
   setting in a test. For example, a pricing helper might read its regular
   rate thousands of times before it reads a changed discount. Why can skip
   repeated reads of the rate while still watching for the discount. For
   short runs, handling a few more reads can cost less than resetting the
   monitor. Why skips repeats sooner if it already had to resume tracking
-  that function for this test. Each test starts with fresh read locations,
-  even when the same settings remain changed. If two modules both define a
-  setting called `rate`, reading one still leaves the other available as
-  evidence.
+  that function for this test. If the helper can also change the rate,
+  Why keeps watching for writes, including during teardown. Each test
+  starts with fresh read locations, even when the same settings remain
+  changed. If two modules both define a setting called `rate`, reading one
+  still leaves the other available as evidence.
 - **Class attributes** can have source locations for direct access through a
   global class name such as `Settings.flag`, or through the first argument of
   a class method or `__new__`. If a subclass inherits the setting, Why looks
