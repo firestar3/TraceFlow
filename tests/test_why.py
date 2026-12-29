@@ -344,11 +344,13 @@ class WhyTests(unittest.TestCase):
         """)
         self.run_tests()
         fee, cart = sorted(self.reports(), key=lambda r: r["test"]["order"])
-        rate = fee["candidates"][0]["changes"][0]
-        coupon = next(c for c in cart["candidates"][0]["changes"] if c["name"] == "delivery_config.COUPON")
-        self.assertEqual(rate["name"], "delivery_config.RATE")
+        fees = {c["name"]: c for c in fee["candidates"][0]["changes"]}
+        carts = {c["name"]: c for c in cart["candidates"][0]["changes"]}
+        rate, coupon = fees["delivery_config.RATE"], carts["delivery_config.COUPON"]
         if hasattr(sys, "monitoring"):
             self.assertEqual([fee["verdict"], cart["verdict"]], ["observed", "observed"])
+            self.assertEqual(fee["candidates"][0]["changes"][0], rate)
+            self.assertEqual(cart["candidates"][0]["changes"][0], coupon)
             self.assertEqual(rate["write"]["site"], {"file": "test_why_example.py", "line": 6})
             self.assertEqual(rate["write"]["fixture"]["name"], "sale")
             self.assertEqual(rate["read"]["site"], {"file": "checkout.py", "line": 3})
@@ -358,8 +360,9 @@ class WhyTests(unittest.TestCase):
             self.assertEqual(coupon["read"]["site"]["line"], 11)
         else:
             self.assertEqual([fee["verdict"], cart["verdict"]], ["unconfirmed", "unconfirmed"])
-            self.assertFalse(rate["write"])
-            self.assertIsNone(coupon["read"])
+            for change in (rate, coupon):
+                self.assertFalse(change["write"])
+                self.assertIsNone(change["read"])
 
     def test_constructor_reads_the_inherited_setting_changed_by_an_earlier_test(self):
         self.write("""
