@@ -183,7 +183,8 @@ to include passing tests, `--traceflow-dir reports` to change the directory, or
 
 Call tracing is off by default. These two modes exclude setup, teardown, skips and expected failures.
 TraceFlow skips tests that already have a trace hook, for example from a debugger.
-It preserves the test outcome if it cannot write a report.
+If coverage still owns the trace hook when the test ends, TraceFlow leaves it in
+place and marks the recording incomplete. A report-writing failure preserves the test outcome.
 
 ## Trace your own project
 

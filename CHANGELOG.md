@@ -19,15 +19,16 @@
 - Why distinguishes more integer and container changes. It follows
   replaced modules and classes, discards stale write locations, and
   preserves the source of a successful deletion when cleanup retries it.
-- Why reuses stable snapshots and shares the work of finding readers.
-  It can stop watching repeated reads while still recording later writes,
-  including when a different setting remains unread.
-- Why can recover conditional reads under coverage on CPython 3.12 through
-  3.14, including after coverage restarts or a generator resumes. On 3.12
-  and 3.13, it can stop checking a skipped branch once a different helper
-  has read the setting. Reports flag conflicting instruction listeners
-  and late coverage that may hide source locations. Boundary comparisons
-  continue on all supported versions.
+- Why skips work on repeated branches and environment lookups while
+  watching for later writes. A pricing helper can read a regular rate
+  thousands of times and still report its first use of a discount.
+- Why can recover first reads and cleanup writes when coverage starts
+  mid-test on CPython 3.12 and later. It follows the executed path across
+  branches, calls and generator resumes. Reports flag conflicting
+  instruction listeners and late coverage that may hide locations.
+- Why reuses snapshots and reader analysis for unchanged helpers. It
+  rechecks mutable settings in large modules and refreshes class ownership
+  when `__module__` changes in place.
 
 ### Profile and compare runs
 
@@ -44,6 +45,11 @@
 
 ### Trace scripts and decorated calls
 
+- Exact call recording leaves a replacement trace hook in place, including
+  when coverage starts inside a generator. Interrupted recordings are
+  marked incomplete. Restoring a finished recorder in fixture teardown
+  no longer stops the next test from being recorded. Tests with an active
+  trace hook are still skipped by `--traceflow=failed` and `--traceflow=all`.
 - Scripts can consume their argument list and receive literal `--` arguments.
   TraceFlow preserves custom exit messages, distinguishes handled generator
   exceptions from failures and releases its hook after the last open call

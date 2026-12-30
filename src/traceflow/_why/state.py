@@ -7,8 +7,8 @@ import tracemalloc
 import types
 import weakref
 from dataclasses import dataclass
-from itertools import islice
-from operator import is_
+from itertools import compress, islice, repeat
+from operator import eq, is_, not_
 
 from .model import printable
 
@@ -16,15 +16,19 @@ _MAX_NAMESPACES = 128
 _MAX_BINDINGS = 4096
 _MAX_CHANGES = 256
 _MAX_MEMBERS = 64
+_MIN_HELPERS = 64
 _MISSING = object()
 _PROCESS = object()
 _ENVIRONMENT = object()
+_FUNCTION_TYPE_ID = id(types.FunctionType)
 _CLASS_DICT = type.__dict__["__dict__"].__get__
+_CLASS_MODULE = type.__dict__["__module__"].__get__
 _CACHE = type(functools.lru_cache()(lambda: None))
 _IGNORED = frozenset((
     "__builtins__", "__cached__", "__doc__", "__loader__", "__spec__",
     "__annotations__", "__dict__", "__weakref__", "__pytest_asyncio_scoped_event_loop",
     "_pytestfixturefunction", "pytestmark", "__warningregistry__",
+    "@py_builtins", "@pytest_ar",
 ))
 
 
@@ -32,8 +36,8 @@ def _stamp(value):
     # Use identities inside containers. Comparing or repr-ing user objects can run code.
     cls = type(value)
     if cls is dict:
-        return ("dict", len(value), tuple((id(k), id(v)) for k, v in
-                                          islice(value.items(), _MAX_MEMBERS)))
+        return ("dict", len(value), tuple(map(id, islice(value, _MAX_MEMBERS))),
+                tuple(map(id, islice(value.values(), _MAX_MEMBERS))))
     if cls is list:
         return ("list", len(value), tuple(map(id, islice(value, _MAX_MEMBERS))))
     if cls is set:
@@ -108,6 +112,40 @@ def _active_patches(state):
                 state[_PROCESS]["mock", name] = id(entry)
 
 
+def _mutable(cls):
+    return cls is dict or cls is list or cls is set or cls is _CACHE
+
+
+def _field(space, name):
+    """A non-string key with a matching hash can run its own equality check."""
+    for key, value in space.items():
+        if type(key) is str and key == name:
+            return value
+    return None
+
+
+def _named(space):
+    return {k: v for k, v in islice(space.items(), _MAX_BINDINGS) if type(k) is str}
+
+
+def _module_name(cls):
+    return _field(_CLASS_DICT(cls), "__module__")
+
+
+def _module_lookup(cls):
+    for key in _CLASS_DICT(cls):
+        if type(key) is not str:
+            return _module_name
+        if key == "__module__":
+            break
+    return _CLASS_MODULE
+
+
+def _defined_here(cls, prefix):
+    owner = _module_name(cls)
+    return type(owner) is str and owner == prefix
+
+
 class Bindings:
     """Reuse stamps for untouched bindings. Mutable members still need a sample."""
 
@@ -118,6 +156,8 @@ class Bindings:
         self.mutable = {}
         self.classes = ()
         self.index_signature = ()
+        self.helper_mask = None
+        self.owners = ()
 
     def _key_order(self, space):
         names = self.names
@@ -125,69 +165,155 @@ class Bindings:
             if len(names) == len(space) and all(map(is_, names, space)):
                 return names
             names = tuple(space)
-            if all(type(key) is str and key.isidentifier() for key in names):
+            if all(type(key) is str and (key.isidentifier() or key in _IGNORED) for key in names):
                 self.names = names
                 return names
             self.names = None
         return list(map(id, space))
 
     def sample(self, kind, prefix, space, remaining, limits):
+        keys, values = space, space.values()
         if len(space) > _MAX_BINDINGS:
-            space = dict(islice(space.items(), _MAX_BINDINGS))
+            keys = tuple(islice(space, _MAX_BINDINGS))
+            values = islice(values, _MAX_BINDINGS)
             limits.add("binding limit")
-        identities = (self._key_order(space), list(map(id, space.values())), min(remaining, len(space)))
-        stamps = self.stamps
-        if identities != self.identities:
+        order = self._key_order(keys)
+        value_ids = list(map(id, values))
+        identities = (order, value_ids, min(remaining, len(keys)))
+        previous = self.identities
+        unchanged = identities == previous
+        if unchanged and self.owners:
+            for ref, owned, get_module in self.owners:
+                cls = ref()
+                if cls is None:
+                    unchanged = False
+                    break
+                owner = get_module(cls)
+                if (type(owner) is str and owner == prefix) != owned:
+                    unchanged = False
+                    break
+        if unchanged and not self.mutable:
+            return self.stamps, None
+        lookup = _named(space) if self.names is None else space
+        if unchanged:
+            for key in self.mutable:
+                if not _mutable(type(lookup.get(key))):
+                    unchanged = False
+                    break
+        if unchanged:
+            rebuild = False
+            changes = {}
+        else:
+            # Reuse the resource names only for a complete namespace in the same order.
+            # Recheck every value. A replacement can reuse a departed object's address.
+            rebuild = not (previous and order is self.names and order is previous[0]
+                           and len(space) == previous[2] and remaining >= len(space))
+            changes = self._scan(kind, prefix, space, value_ids, remaining, limits, rebuild)
             self.identities = identities
-            stamps = {}
-            self.mutable.clear()
-            classes, indexed = [], []
-            for key, value in space.items():
-                if type(key) is not str or key in _IGNORED or not key.isidentifier():
+        for key, resource in self.mutable.items():
+            stamp = _stamp(lookup[key])
+            if stamp[0] in ("dict", "list", "set") and stamp[1] > _MAX_MEMBERS:
+                limits.add("shallow container sample")
+            if not rebuild and self.stamps[resource] == stamp:
+                continue
+            changes[resource] = stamp
+        if rebuild:
+            self.stamps = changes
+            return changes, None
+        if changes:
+            self.stamps = self.stamps.copy()
+            self.stamps.update(changes)
+        return self.stamps, changes
+
+    def _changed_settings(self, kind, prefix, space, value_ids):
+        """Check the type and identity of each helper before reusing its stamp."""
+        functions = map(type, compress(space.values(), self.helper_mask))
+        if not all(map(is_, functions, repeat(types.FunctionType))):
+            return None
+        prior = compress(self.identities[1], self.helper_mask)
+        if not all(map(eq, prior, compress(value_ids, self.helper_mask))):
+            return None
+        changed = {}
+        classes = []
+        for key in compress(self.names, map(not_, self.helper_mask)):
+            if key in _IGNORED:
+                continue
+            value = space[key]
+            if key in self.mutable:
+                if not _mutable(type(value)):
+                    return None
+                continue
+            if kind == "global" and issubclass(type(value), type) and _defined_here(value, prefix):
+                classes.append((key, id(value)))
+            resource = kind, prefix + "." + key
+            old = self.stamps[resource]
+            stamp = _stamp(value)
+            if stamp == old:
+                continue
+            if old[0] not in ("number", "scalar") or stamp[0] not in ("number", "scalar"):
+                return None
+            changed[resource] = stamp
+        return changed if tuple(classes) == self.classes else None
+
+    def _scan(self, kind, prefix, space, value_ids, remaining, limits, rebuild):
+        if not rebuild and self.helper_mask is not None:
+            changes = self._changed_settings(kind, prefix, space, value_ids)
+            if changes is not None:
+                return changes
+        stamps = {}
+        prior = None if rebuild else iter(self.stamps.items())
+        self.mutable.clear()
+        owners = {}
+        classes, indexed = [], []
+        function = types.FunctionType
+        for identity, (key, value) in zip(value_ids, space.items()):
+            if prior is not None:
+                if key in _IGNORED:
+                    continue
+                resource, old = next(prior)
+            else:
+                if type(key) is not str or key in _IGNORED:
+                    continue
+                if self.names is None and not key.isidentifier():
                     continue
                 if len(stamps) >= remaining:
                     limits.add("binding limit")
                     break
-                resource = (kind, prefix + "." + key)
-                cls = type(value)
-                if cls is dict or cls is list or cls is set or cls is _CACHE:
-                    self.mutable[key] = resource
+                resource = kind, prefix + "." + key
+                old = None
+            cls = type(value)
+            if cls is function:
+                indexed.append(identity)
+                stamp = ("object", _FUNCTION_TYPE_ID, identity)
+                if stamp != old:
+                    stamps[resource] = stamp
+                continue
+            if _mutable(cls):
+                self.mutable[key] = resource
+                if prior is None:
                     stamps[resource] = None
-                else:
-                    stamps[resource] = _stamp(value)
-                if cls is types.FunctionType or cls is classmethod or cls is staticmethod:
-                    indexed.append(id(value))
-                elif kind == "global" and cls is types.ModuleType:
-                    indexed.append((key, id(value)))
-                elif kind == "global" and issubclass(cls, type):
-                    owner = _CLASS_DICT(value).get("__module__")
-                    if type(owner) is str and owner == prefix:
-                        classes.append((key, id(value)))
-            self.classes = tuple(classes)
-            self.index_signature = tuple(indexed)
-        for key, resource in self.mutable.items():
-            value = space[key]
-            if type(value) is not _CACHE and len(value) > _MAX_MEMBERS:
-                limits.add("shallow container sample")
+                continue
             stamp = _stamp(value)
-            if stamps is self.stamps:
-                if stamps[resource] == stamp:
-                    continue
-                stamps = stamps.copy()
-            stamps[resource] = stamp
-        self.stamps = stamps
+            if stamp != old:
+                stamps[resource] = stamp
+            if cls is classmethod or cls is staticmethod:
+                indexed.append(identity)
+            elif kind == "global" and cls is types.ModuleType:
+                indexed.append((key, identity))
+            elif kind == "global" and issubclass(cls, type):
+                owned = _defined_here(value, prefix)
+                owners[identity] = weakref.ref(value), owned, _module_lookup(value)
+                if owned:
+                    classes.append((key, identity))
+        self.owners = tuple(owners.values())
+        self.classes = tuple(classes)
+        self.index_signature = tuple(indexed)
+        self.helper_mask = None
+        if not rebuild and len(indexed) >= _MIN_HELPERS and len(indexed) * 2 >= len(space):
+            mask = bytes(map(is_, map(type, space.values()), repeat(types.FunctionType)))
+            if sum(mask) * 2 >= len(space):
+                self.helper_mask = mask
         return stamps
-
-
-def _differences(previous, current):
-    for prefix in previous.keys() | current.keys():
-        old, new = previous.get(prefix, {}), current.get(prefix, {})
-        if old is new or old == new:
-            continue
-        for key in old.keys() | new.keys():
-            before, after = old.get(key, _MISSING), new.get(key, _MISSING)
-            if before != after:
-                yield prefix, key, before, after
 
 
 @dataclass
@@ -234,8 +360,10 @@ class State:
     def _eligible(self, module):
         if type(module) is not types.ModuleType:
             return False
-        filename = vars(module).get("__file__")
-        return bool(self.prefixes or (type(filename) is str and self.sources.relative(filename)))
+        if self.prefixes:
+            return True
+        filename = _field(vars(module), "__file__")
+        return bool(type(filename) is str and self.sources.relative(filename))
 
     def _register(self, name, module):
         if not self._add(name, module):
@@ -253,6 +381,8 @@ class State:
 
     def _update_classes(self, name, space, classes):
         self._clear_classes(name)
+        if self.bindings[name].names is None:
+            space = _named(space)
         for key, _ in classes:
             prefix = name + "." + key
             if prefix in self.module_classes:
@@ -283,6 +413,12 @@ class State:
         self.revision += 1
         return True
 
+    def matches_owner(self, module, resource, identity):
+        """Verify a receiver when an instruction was hidden during the call."""
+        bindings = self.bindings.get(module)
+        stamp = bindings and bindings.stamps.get(resource)
+        return bool(stamp and stamp[0] == "object" and stamp[2] == identity)
+
     def spaces(self):
         for name, classes in self.module_classes.items():
             ref = self.namespaces[name]
@@ -296,7 +432,7 @@ class State:
                     if cls is not None:
                         yield "class", prefix, _CLASS_DICT(cls)
 
-    def snapshot(self):
+    def snapshot(self, updates=None):
         process = {
             ("process", "tracemalloc"): tracemalloc.is_tracing(),
             ("process", "sys.path"): _stamp(sys.path),
@@ -314,7 +450,10 @@ class State:
                 break
             bindings = self.bindings[prefix]
             classes, signature = bindings.classes, bindings.index_signature
-            stamps = bindings.sample(kind, prefix, space, remaining, self.limits)
+            previous = bindings.stamps
+            stamps, changes = bindings.sample(kind, prefix, space, remaining, self.limits)
+            if changes and updates is not None and self.last.get(prefix) is previous:
+                updates[prefix] = changes
             if classes != bindings.classes:
                 self._update_classes(prefix, space, bindings.classes)
             if signature != bindings.index_signature:
@@ -336,7 +475,8 @@ class State:
                     owner = self.namespaces[prefix]()
                     if owner is not None:
                         space = vars(owner) if type(owner) is types.ModuleType else _CLASS_DICT(owner)
-                        if issubclass(type(space.get(attr)), mock_type):
+                        value = _field(space, attr) if self.bindings[prefix].names is None else space.get(attr)
+                        if issubclass(type(value), mock_type):
                             return "mock"
         return key[0]
 
@@ -354,19 +494,36 @@ class State:
                 recorded = True
         return recorded
 
+    def _differences(self, current, updates):
+        for prefix in self.last.keys() | current.keys():
+            old, new = self.last.get(prefix, {}), current.get(prefix, {})
+            if old is new:
+                continue
+            keys = updates.get(prefix)
+            # Near the cap, keep the same selection order as a full comparison.
+            if keys is None or len(keys) + len(self.changes) > _MAX_CHANGES:
+                if old == new:
+                    continue
+                keys = old.keys() | new.keys()
+            for key in keys:
+                before, after = old.get(key, _MISSING), new.get(key, _MISSING)
+                if before != after:
+                    yield prefix, key, before, after
+
     def advance(self, test, writes):
         revision = self.revision
         written_namespaces = {
             key: self.namespaces.get(key[1].rpartition(".")[0])
             for key in writes if key[0] in ("global", "class")
-        }
+        } if writes else {}
         self._refresh_modules()
         new = ()
         if tuple(sys.modules) != self.module_names:
             previous_names = set(self.module_classes)
             self.discover()
             new = self.module_classes.keys() - previous_names
-        now = self.snapshot()
+        updates = {}
+        now = self.snapshot(updates)
         for name in new:
             # A first import is the baseline, not evidence of a leak.
             for prefix in (name, *self.module_classes[name]):
@@ -375,7 +532,7 @@ class State:
         if now == self.last and self.revision == revision:
             return False
         recorded = False
-        for prefix, key, before, after in _differences(self.last, now):
+        for prefix, key, before, after in self._differences(now, updates):
             if self.initial.get(prefix, {}).get(key, _MISSING) == after:
                 self.changes.pop(key, None)
                 continue

@@ -136,6 +136,54 @@ class PytestPluginTests(unittest.TestCase):
         self.assertIn("active trace hook", self.run_pytest("--traceflow=all"))
         self.assertFalse(self.reports.exists())
 
+    def test_hook_installed_in_one_test_stays_active_in_the_next(self):
+        self.write("""
+            import sys
+            import pytest
+
+            @pytest.fixture(scope="module")
+            def observer():
+                def trace(frame, event, arg):
+                    return None
+                previous = sys.gettrace()
+                try:
+                    yield trace
+                finally:
+                    sys.settrace(previous)
+
+            def test_start(observer):
+                sys.settrace(observer)
+
+            def test_still_active(observer):
+                assert sys.gettrace() is observer
+        """)
+        self.assertIn("active trace hook", self.run_pytest("--traceflow=all"))
+        report, = self.reports.glob("*.json")
+        self.assertTrue(json.loads(report.read_text(encoding="utf-8"))["incomplete"])
+
+    def test_finalizer_restoring_an_expired_hook_does_not_skip_the_next_test(self):
+        self.write("""
+            import sys
+
+            def test_temporary_debugger(request):
+                saved = sys.gettrace()
+                request.addfinalizer(lambda: sys.settrace(saved))
+                sys.settrace(lambda frame, event, arg: None)
+
+            def values():
+                yield 3
+
+            def test_after():
+                assert list(values()) == [3]
+        """)
+        output = self.run_pytest("--traceflow=all")
+        self.assertNotIn("active trace hook", output)
+        self.assertEqual(len(list(self.reports.glob("*.json"))), 2)
+        report, = self.reports.glob("test_after-*.json")
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertFalse(data.get("incomplete"))
+        self.assertIn("values", [call["name"] for call in data["calls"]])
+
     def test_unwritable_directory_does_not_change_test_outcome(self):
         self.write("def test_fail(): assert False")
         self.reports.write_text("untouched", encoding="utf-8")

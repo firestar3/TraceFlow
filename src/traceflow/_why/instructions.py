@@ -2,9 +2,11 @@
 
 import dis
 import sys
+from bisect import bisect_left
+from collections import namedtuple
 from types import ModuleType
 
-_CACHE = bytes([dis.opmap.get("CACHE", 0)])
+_PADDING = bytes([dis.opmap.get("CACHE", 0), dis.opmap["EXTENDED_ARG"]])
 _GLOBAL_ATTR = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["LOAD_ATTR"]])
 _GLOBAL_SET = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["STORE_ATTR"]])
 _GLOBAL_DEL = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["DELETE_ATTR"]])
@@ -19,7 +21,7 @@ def _known_module(owner, modules):
     return owner is sys or (type(name) is str and name in modules)
 
 
-def access_flags(func, class_method, modules):
+def access_flags(func, class_method, modules, space):
     """Screen for potential reads and writes without disassembling unused code."""
     code = func.__code__
     opcodes = code.co_code[::2]
@@ -31,13 +33,13 @@ def access_flags(func, class_method, modules):
         attributes_read = dis.opmap["LOAD_ATTR"] in opcodes
         writes |= dis.opmap["STORE_ATTR"] in opcodes or dis.opmap["DELETE_ATTR"] in opcodes
     if globals_read:
-        # CPython inserts inline caches between a global load and its attribute access.
-        direct = opcodes.replace(_CACHE, b"")
+        # Caches and wide arguments can separate a global load from its attribute.
+        direct = opcodes.translate(None, _PADDING)
         attributes_read |= _GLOBAL_ATTR in direct
         assigns = _GLOBAL_SET in direct or _GLOBAL_DEL in direct
         if attributes_read or assigns:
             for name in code.co_names:
-                owner = dict.get(func.__globals__, name)
+                owner = dict.get(space, name)
                 if _known_module(owner, modules):
                     module_access = True
                     writes |= assigns
@@ -63,153 +65,265 @@ def _receiver(previous, argument):
     return None
 
 
-_EXITS = ("RETURN_VALUE", "RETURN_CONST", "YIELD_VALUE", "RAISE_VARARGS", "RERAISE")
 _JUMPS = ("JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT")
 
 
-def _can_share_lines(code, instructions):
-    """Subscribing to LINE can wake up sites a coverage tool has already disabled."""
-    if code.co_exceptiontable:
+_CALLS = tuple(dis.opmap[name] for name in ("CALL", "CALL_KW", "CALL_FUNCTION_EX") if name in dis.opmap)
+
+
+_LINEAR = bytes(dis.opmap[name] for name in (
+    "CACHE", "RESUME", "NOP", "LOAD_GLOBAL", "LOAD_ATTR", "LOAD_FAST", "LOAD_FAST_BORROW",
+    "LOAD_CONST", "LOAD_SMALL_INT", "BUILD_TUPLE", "BINARY_OP", "RETURN_VALUE", "EXTENDED_ARG"
+) if name in dis.opmap)
+
+
+def straight_reader(code):
+    """The return confirms all direct loads in a single uninterrupted expression."""
+    ops = code.co_code[::2]
+    if ops.translate(None, _LINEAR):
         return False
-    required = set()
-    resumed = False
-    for op in instructions:
-        if op.opname in ("EXTENDED_ARG", "RETURN_GENERATOR"):
-            return False
-        if op.opname != "RESUME" and (resumed or op.starts_line or op.is_jump_target):
-            required.add(op.offset)
-        resumed = op.opname == "RESUME"
-    try:
-        for op in dis.get_instructions(code, adaptive=True):
-            if op.offset in required:
-                if op.opname != "INSTRUMENTED_LINE":
-                    return False
-                required.remove(op.offset)
-    except (IndexError, KeyError, ValueError):
+    if dis.opmap["LOAD_ATTR"] not in ops:
+        return True
+    if dis.opmap["BINARY_OP"] in ops:
         return False
-    return not required
+    lines = code.co_lines()
+    next(lines, None)
+    return len({line for _, _, line in lines if line is not None}) <= 1
+
+
+_ARITHMETIC = bytes(dis.opmap[name] for name in (
+    "CACHE", "RESUME", "NOP", "LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_SMALL_INT",
+    "LOAD_CONST", "RETURN_CONST", "RETURN_VALUE", "UNARY_NEGATIVE", "UNARY_INVERT",
+    "UNARY_POSITIVE", "BINARY_OP", "EXTENDED_ARG",
+) if name in dis.opmap)
+
+
+def numeric_expression(code):
+    """Restrict the shortcut to arithmetic on one exact number and constants."""
+    return (code.co_argcount == code.co_nlocals == 1 and not code.co_names
+            and not code.co_code[::2].translate(None, _ARITHMETIC)
+            and all(c is None or type(c) is int or type(c) is float for c in code.co_consts))
+
+
+_OPERATORS = (
+    "BINARY_OP", "BINARY_SUBSCR", "UNARY_NEGATIVE", "UNARY_POSITIVE", "UNARY_INVERT", "COMPARE_OP", "CONTAINS_OP"
+)
+_Window = namedtuple("_Window", "cursor limit only_read")
+
+
+def _sites(offsets):
+    # Most helpers have one or two sites. Keep membership cheap on large functions too.
+    return tuple(offsets) if len(offsets) <= 8 else frozenset(offsets)
 
 
 class LinePlan:
-    """Find proof of a global load when a one-shot LINE callback hides its instruction."""
+    """Track direct accesses along the executed path without retaining user frames."""
 
-    def __init__(self, events, branches):
-        self.events = events
-        self.branches = branches
-        self.mask = 0
-        self.destinations = {}
-        self.fallthrough = {}
-        self.paired_branches = {}
+    __slots__ = (
+        "abrupt", "actions", "aliases", "calls", "cursor", "direct", "ends", "entry", "exits", "first",
+        "frame", "guarded", "handlers", "implicit", "limit", "loads", "lower", "mask", "offsets", "operator",
+        "owners", "paired", "parents", "peers", "return_sites", "shared", "silent", "single", "split",
+        "start", "stops", "trailing", "windows", "witness",
+    )
 
-    def _segment(self, anchor, entries, pending, end):
-        """Reads before a join need evidence of which path reached it."""
-        reads = tuple(op for op in pending if op.offset < entries[-1])
-        if not reads:
-            return
-        if anchor is not None:
-            self.fallthrough[anchor] = (anchor, end, reads)
-        for start in entries:
-            if start > reads[-1].offset:
-                break
-            self.destinations[start] = (start, end, reads)
+    def __init__(self, code, instructions, actions, events, branches):
+        self.offsets = tuple(actions)
+        self.actions = actions
+        self.loads = None
+        self.aliases = None
+        self.handlers = ()
+        if code.co_exceptiontable:
+            self.handlers = tuple(sorted({e.target for e in dis.Bytecode(code).exception_entries}))
+        self.entry = False
+        self.exits = None
+        self.abrupt = False
+        self.shared = False
+        self.trailing = 0
+        self.operator = None
+        self.implicit = False
+        self._layout(code, instructions, events, branches)
+        self.owners = {} if self.loads else None
+        self.cursor = self.start = self.limit = 0
+        self.reset()
 
-    def _branches(self, instructions):
-        for op, following in zip(instructions, instructions[1:]):
-            if op.opcode not in dis.hasjrel and op.opname != "NOT_TAKEN":
-                continue
-            if op.opname in _JUMPS:
-                if op.argval in self.destinations:
-                    self.mask |= self.events.JUMP
-            elif op.argval in self.destinations or following.offset in self.destinations:
-                self.mask |= self.branches
-                if not hasattr(self.events, "BRANCH_LEFT"):
-                    self.paired_branches[op.offset] = (
-                        self.destinations.get(op.argval) or self.destinations[following.offset]
-                    )
-
-    def witnesses(self, code, instructions):
-        """Recover global reads hidden by line coverage only on an unbroken path."""
-        jumps = {}
+    def _layout(self, code, instructions, events, branches):
+        """Only subscribe to transfers that can confirm a missing instruction."""
+        stops, ends, returns, paired, split, calls = [], [], [], [], [], []
+        mask = events.INSTRUCTION
+        exits = {}
+        resume = previous = None
+        pending = dirty = False
         for op in instructions:
-            if op.opcode in dis.hasjrel:
-                jumps.setdefault(op.argval, set()).add(op.positions.lineno)
-        witnesses = {}
-        pending = []
-        entries = []
-        anchor = None
-        first_lines = {}
-        resumed = False
-        for index, op in enumerate(instructions):
-            masked = resumed or op.starts_line
-            resumed = op.opname == "RESUME"
-            if resumed or op.is_jump_target:
-                first_lines.clear()
-            if resumed:
-                pending.clear()
-                entries.clear()
-                anchor = None
+            if op.opname == "EXTENDED_ARG":
                 continue
-            if op.is_jump_target:
-                if not entries or entries[-1] != op.offset:
-                    entries.append(op.offset)
-                masked = masked or jumps.get(op.offset) != {op.positions.lineno}
-            if masked and op.opname == "LOAD_GLOBAL" and op.positions.lineno is not None:
-                if op.argval in first_lines:
-                    witnesses[op.offset] = ((op.argval, first_lines[op.argval]),)
+            if previous and previous.opname == "RESUME" and not previous.arg:
+                resume = op.offset
+                self.entry = sys.version_info < (3, 13) or op.positions.lineno != code.co_firstlineno
+            if op.opname == "NOT_TAKEN":
+                if self.aliases is None:
+                    self.aliases = {}
+                self.aliases[op.offset] = previous.offset
+            transfer = True
+            if op.opcode in dis.hasjrel:
+                if op.opname in _JUMPS:
+                    edge = events.JUMP
                 else:
-                    first_lines[op.argval] = op.positions.lineno
-                pending.append(op)
-            jump = op.opcode in dis.hasjrel or op.opname == "NOT_TAKEN"
-            transfer = jump or op.opname in _EXITS
-            if not masked or transfer:
+                    edge = branches
+                    if not hasattr(events, "BRANCH_LEFT"):
+                        paired.append(op)
+                mask |= edge
                 if pending:
-                    if entries:
-                        self._segment(anchor, entries, pending, op.offset)
-                    if first_lines:
-                        witnesses[op.offset] = tuple(first_lines.items())
-                    if op.opname == "YIELD_VALUE":
-                        self.mask |= self.events.PY_YIELD
-                    elif op.opname in ("RETURN_VALUE", "RETURN_CONST"):
-                        self.mask |= self.events.PY_RETURN
-                entries.clear()
-                first_lines.clear()
-                pending.clear()
-                anchor = None if transfer else op.offset
-            if jump and index + 1 < len(instructions):
-                entries.append(instructions[index + 1].offset)
-        if self.destinations or self.fallthrough or any(
-                op.starts_line and op.opname in ("LOAD_ATTR", "STORE_ATTR", "DELETE_ATTR")
-                for op in instructions):
-            if _can_share_lines(code, instructions):
-                self.mask = self.events.LINE
-                return {}
-            if self.destinations:
-                self._branches(instructions)
-        return witnesses
+                    self.trailing |= edge
+            elif op.opname in ("RETURN_CONST", "RETURN_VALUE"):
+                if pending:
+                    mask |= events.PY_RETURN
+                    returns.append(op.offset)
+                    if previous.opname == "LOAD_GLOBAL" and not op.is_jump_target:
+                        exits[op.offset] = self.actions[previous.offset]
+            elif op.opname == "YIELD_VALUE":
+                mask |= events.PY_RESUME
+                if pending:
+                    mask |= events.PY_YIELD
+            elif op.opname == "RERAISE":
+                self.abrupt |= pending
+            elif op.opname not in ("RAISE_VARARGS", "RESUME"):
+                transfer = False
+            if transfer:
+                stops.append(op.offset)
+                if pending:
+                    ends.append(op.offset)
+                pending = dirty = False
+            elif op.opcode in _CALLS and pending:
+                mask |= events.CALL
+                calls.append(op.offset)
+                dirty = False
+            action = self.actions.get(op.offset)
+            if action:
+                pending = True
+                dirty |= not action[0]
+                if action[2]:
+                    if self.loads is None:
+                        self.loads = {}
+                    self.loads[previous.offset] = action[2], action[1] if action[0] else None
+                    if op.starts_line or op.positions.lineno != previous.positions.lineno:
+                        split.append(op.offset)
+            if pending and op.opname in _OPERATORS:
+                self.implicit |= dirty
+                if self.operator is None:
+                    self.operator = op.offset
+            previous = op
+        if exits and len(exits) == len(self.offsets) and not self.handlers:
+            self.exits = exits
+        self.split = _sites(split)
+        self.stops = tuple(stops)
+        self.ends = _sites(ends)
+        self.calls = _sites(calls)
+        self._transfers(events, mask, resume, returns, paired)
+
+    def _transfers(self, events, mask, resume, returns, paired):
+        if len(self.offsets) == 1:
+            site = self.offsets[0]
+            previous = bisect_left(self.stops, site)
+            self.lower = self.stops[previous - 1] if previous else -1
+            self.single = self._lookup(site)
+            self.windows = None
+        else:
+            self.windows = {}
+        self.first = self.window(resume) if resume is not None else None
+        if self.first and self.entry:
+            mask |= events.PY_START
+        # On 3.12 and 3.13, disabling a branch disables both destinations.
+        lookup = self.window if self.windows is None else self._lookup
+        self.paired = _sites([op.offset for op in paired if lookup(op.argval) or lookup(op.offset + 2)])
+        self.guarded = not self.first and not self.handlers and not mask & events.PY_RESUME
+        self.return_sites = _sites(returns) if self.guarded else ()
+        self.witness = events.PY_RETURN
+        self.direct = None
+        if self.guarded:
+            mask &= ~events.PY_RETURN
+            if len(self.offsets) == 1:
+                event = self.actions[self.offsets[0]]
+                if event[0] and event[2] is None:
+                    self.direct = event[1]
+        if mask & events.PY_RESUME:
+            self.exits = None
+        self.abrupt = bool(self.abrupt and self.handlers and not mask & events.PY_RESUME)
+        if self.abrupt:
+            mask |= events.CALL
+            if self.entry:
+                mask |= events.PY_START
+        self.mask = mask
+
+    def guard_returns(self, events, entering):
+        if self.return_sites:
+            if entering:
+                self.witness |= events.PY_START
+            else:
+                # Same-line entries must keep both sides of a branch observable.
+                self.paired = _sites(self.stops)
+
+    def reset(self):
+        self.peers = None
+        self.frame = self.parents = self.silent = None
+        if self.owners:
+            self.owners.clear()
+
+    def _lookup(self, start):
+        cursor = bisect_left(self.offsets, start)
+        boundary = bisect_left(self.stops, start)
+        if cursor == len(self.offsets) or boundary == len(self.stops):
+            return None
+        end = self.stops[boundary]
+        if self.offsets[cursor] >= end:
+            return None
+        read, name, *_ = self.actions[self.offsets[cursor]]
+        only = read and (cursor + 1 == len(self.offsets) or self.offsets[cursor + 1] >= end)
+        return _Window(cursor, end, name if only else None)
+
+    def needed(self, window, unread):
+        if window.only_read is not None:
+            return window.only_read in unread
+        if self.loads and self.guarded:
+            for index in range(window.cursor, len(self.offsets)):
+                at = self.offsets[index]
+                if at >= window.limit:
+                    return False
+                action = self.actions[at]
+                if not action[0] or action[1] in unread:
+                    return True
+            return False
+        return True
+
+    def window(self, start):
+        """Find the actions from an observed destination up to the next transfer."""
+        if self.windows is None:
+            return self.single if self.lower < start <= self.offsets[0] else None
+        if start not in self.windows:
+            self.windows[start] = self._lookup(start)
+        return self.windows[start]
 
 
 def operations(code, argument, filename, plan=None):
-    """Map instruction offsets to reads and writes with a known receiver."""
+    """Map bytecode offsets to direct reads, writes and deletes."""
     instructions = dis.get_instructions(code)
-    if plan is not None:
+    if plan:
         instructions = list(instructions)
-        witnesses = plan.witnesses(code, instructions)
-    events = {}
-    first_line = code.co_firstlineno
+    actions = {}
     previous = None
+    target = False
     for op in instructions:
-        prior = witnesses.get(op.offset) if plan is not None else None
-        line_offset = op.positions.lineno
-        if line_offset is not None:
-            line_offset -= first_line
+        if op.opname == "EXTENDED_ARG":
+            target |= bool(op.is_jump_target)
+            continue
+        line = op.positions.lineno
         if op.opname in _GLOBAL_ACCESS:
-            events[op.offset] = _GLOBAL_ACCESS[op.opname], op.argval, None, prior, filename, line_offset
-        elif op.opname in _ATTR_ACCESS and previous is not None:
-            # At a jump target the receiver could have come from a different branch.
-            receiver = None if op.is_jump_target else _receiver(previous, argument)
+            actions[op.offset] = _GLOBAL_ACCESS[op.opname], op.argval, None, filename, line
+        elif op.opname in _ATTR_ACCESS and previous is not None and not target and not op.is_jump_target:
+            receiver = _receiver(previous, argument)
             if receiver:
-                events[op.offset] = _ATTR_ACCESS[op.opname], op.argval, receiver, prior, filename, line_offset
-        if prior is not None and op.offset not in events:
-            events[op.offset] = True, None, None, prior, filename, line_offset
+                actions[op.offset] = _ATTR_ACCESS[op.opname], op.argval, receiver, filename, line
         previous = op
-    return events
+        target = False
+    if plan:
+        return actions, LinePlan(code, instructions, actions, *plan)
+    return actions

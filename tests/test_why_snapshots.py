@@ -6,10 +6,11 @@ import types
 import unittest
 import weakref
 from pathlib import Path
+from unittest.mock import patch
 
 from traceflow._why.model import Sources
 from traceflow._why.model import Test as RecordedTest
-from traceflow._why.state import State
+from traceflow._why.state import _MAX_BINDINGS, State
 
 
 class SnapshotTests(unittest.TestCase):
@@ -37,6 +38,53 @@ class SnapshotTests(unittest.TestCase):
         replacement.rate = 4
         self.assertTrue(state.advance(self.test, {key: site}))
         self.assertEqual(state.changes[key].write, site)
+
+    def test_class_move_without_rebinding_changes_the_index(self):
+        prefix = self.name + ".Policy"
+        for original, other in ((self.name, "outside"), ("outside", self.name)):
+            with self.subTest(owner=original):
+                policy = type("Policy", (), {"__module__": original, "rate": 1})
+                self.module.Policy = policy
+                state = self.track()
+                revision = state.revision
+                policy.__module__ = other
+                state.advance(self.test, {})
+                self.assertEqual(prefix in state.namespaces, other == self.name)
+                self.assertGreater(state.revision, revision)
+                policy.__module__ = original
+                state.advance(self.test, {})
+                self.assertEqual(prefix in state.namespaces, original == self.name)
+                self.assertFalse(state.changes)
+
+    def test_class_and_mutable_lookups_skip_colliding_keys(self):
+        calls = []
+
+        class Key:
+            def __init__(self, name):
+                self.name = name
+
+            def __hash__(self):
+                return hash(self.name)
+
+            def __eq__(self, other):
+                calls.append(self.name)
+                return False
+
+        namespace = vars(self.module)
+        namespace[Key("registry")] = namespace[Key("Policy")] = None
+        values = self.module.registry = []
+        policy = self.module.Policy = type("Policy", (), {"__module__": self.name, "limit": 0})
+        calls.clear()
+        state = self.track()
+        self.assertFalse(state.advance(self.test, {}))
+        values.append(1)
+        policy.limit = 1
+        self.assertTrue(state.advance(self.test, {}))
+        self.assertEqual(set(state.changes), {
+            ("global", self.name + ".registry"),
+            ("class", self.name + ".Policy.limit"),
+        })
+        self.assertFalse(calls)
 
     def test_same_values_in_the_same_order_can_have_different_names(self):
         self.module.rate = 1
@@ -115,3 +163,140 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsNone(ref())
         self.assertFalse(state.advance(self.test, {}))
         self.assertFalse(state.changes)
+
+    def test_pytest_rewrite_aliases_do_not_hide_a_replaced_function(self):
+        space = vars(self.module)
+        space["@py_builtins"] = sys.modules["builtins"]
+        space["@pytest_ar"] = types.ModuleType("rewrite")
+        self.module.read = lambda: 1
+        state = self.track()
+        revision = state.revision
+        space["@pytest_ar"] = types.ModuleType("another_rewrite")
+        self.assertFalse(state.advance(self.test, {}))
+        self.assertEqual(state.revision, revision)
+        self.module.read = lambda: 2
+        self.assertTrue(state.advance(self.test, {}))
+        self.assertGreater(state.revision, revision)
+        self.assertEqual(list(state.changes), [("global", self.name + ".read")])
+
+    def test_dictionary_tracks_keys_and_their_associated_values(self):
+        first, second = object(), object()
+        registry = self.module.registry = {"a": first, "b": second}
+        state = self.track()
+        registry.update(a=second, b=first)
+        self.assertTrue(state.advance(self.test, {}))
+        registry.update(a=first, b=second)
+        self.assertFalse(state.advance(self.test, {}))
+        self.assertFalse(state.changes)
+        registry["c"] = registry.pop("b")
+        self.assertTrue(state.advance(self.test, {}))
+
+    def test_same_names_track_type_changes_and_mutations_together(self):
+        self.module.code = "free"
+        self.module.rates = [1]
+        self.module.total = 0
+        state = self.track()
+        self.module.code = {"coupon": 1}
+        self.module.rates.append(2)
+        self.module.total = lambda: 10
+        self.assertTrue(state.advance(self.test, {}))
+        for attr in ("code", "rates", "total"):
+            self.assertIn(("global", self.name + "." + attr), state.changes)
+
+        second = RecordedTest("second", {"order": 2})
+        self.module.code["coupon"] = 2
+        self.module.total = 0
+        self.assertTrue(state.advance(second, {}))
+        self.assertNotIn(("global", self.name + ".total"), state.changes)
+        self.assertIs(state.changes["global", self.name + ".rates"].test, self.test)
+        self.assertIs(state.changes["global", self.name + ".code"].test, second)
+
+        self.module.rates = [1]
+        self.module.code = "free"
+        self.assertFalse(state.advance(second, {}))
+        self.assertFalse(state.changes)
+
+    def test_intermediate_snapshot_does_not_replace_the_last_test_boundary(self):
+        self.module.fee = self.module.tax = 0
+        state = self.track()
+        self.module.fee = 1
+        state.snapshot()
+        self.module.tax = 2
+        self.assertTrue(state.advance(self.test, {}))
+        self.assertEqual(set(state.changes), {
+            ("global", self.name + ".fee"),
+            ("global", self.name + ".tax"),
+        })
+
+    def test_a_reused_list_address_cannot_trigger_application_length_checks(self):
+        class Replacement:
+            def __len__(self):
+                raise AssertionError("called user __len__")
+
+        self.module.items = []
+        state = self.track()
+        address = id(self.module.items)
+        replacement = self.module.items = Replacement()
+
+        def identity(obj):
+            return address if obj is replacement else id(obj)
+
+        with patch("traceflow._why.state.id", identity, create=True):
+            self.assertTrue(state.advance(self.test, {}))
+            self.assertFalse(state.advance(self.test, {}))
+        self.assertEqual(list(state.changes), [("global", self.name + ".items")])
+
+    def test_helper_cache_detects_function_changes_and_rechecks_class_ownership(self):
+        def quote():
+            return 1
+
+        for index in range(80):
+            setattr(self.module, f"quote_{index}", quote)
+        self.module.fee = 0
+        self.module.history = []
+        self.module.Policy = type("Policy", (), {"__module__": self.name, "fee": 0})
+        state = self.track()
+        revision = state.revision
+        for fee in (1, 2, 3):
+            self.module.fee = fee
+            self.module.history.append(fee)
+            self.assertTrue(state.advance(self.test, {}))
+            self.assertEqual(state.revision, revision)
+        self.assertEqual(set(state.changes), {
+            ("global", self.name + ".fee"),
+            ("global", self.name + ".history"),
+        })
+        self.module.fee = 0
+        self.module.Policy.__module__ = "another"
+        self.assertTrue(state.advance(self.test, {}))
+        self.assertNotIn(self.name + ".Policy", state.namespaces)
+        self.assertGreater(state.revision, revision)
+        revision = state.revision
+        self.module.quote_79 = lambda: 2
+        self.assertTrue(state.advance(self.test, {}))
+        self.assertIn(("global", self.name + ".quote_79"), state.changes)
+        self.assertGreater(state.revision, revision)
+
+    def test_binding_limit_does_not_rehash_application_keys(self):
+        class Key:
+            calls = 0
+
+            def __hash__(self):
+                self.calls += 1
+                return object.__hash__(self)
+
+        key = Key()
+        space = vars(self.module)
+        space[key] = None
+        self.module.first = 1
+        space.update((f"setting_{i}", None) for i in range(_MAX_BINDINGS))
+        self.module.last = 1
+        calls = key.calls
+        state = self.track()
+        self.assertIn("binding limit", state.limits)
+        self.module.last = 2
+        self.assertFalse(state.advance(self.test, {}))
+        self.module.first = 2
+        self.assertTrue(state.advance(self.test, {}))
+        self.assertEqual(list(state.changes), [("global", self.name + ".first")])
+        self.assertEqual(key.calls, calls)

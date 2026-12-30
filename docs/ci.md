@@ -153,6 +153,17 @@ types before sharing reports. Argument values and exception messages are omitted
 ```
 
 The plugin requires pytest 7 or later and traces calls under pytest's project
-root on the test thread. It skips tests with an active trace hook. Run separately
-from debuggers or coverage tools that use one. Each saved test has an HTML page
-and a JSON file with the same stem. Existing reports are preserved on reruns.
+root on the test thread. It skips tests with an active trace hook. Each saved
+test has an HTML page and a JSON file with the same stem. Existing reports are
+preserved on reruns.
+
+If coverage still owns the trace hook when the test body ends, TraceFlow
+leaves the new hook in place. It also respects an explicit `sys.settrace(None)`.
+If a fixture restores an expired TraceFlow hook during teardown, it retires
+on the next call so recording can start normally for the next test.
+
+Check `incomplete` in the saved JSON before comparing call counts. A tool that
+temporarily replaces the hook and restores it during the same call can leave
+a gap that TraceFlow cannot detect. Run the tools separately if you need a
+complete call recording. To investigate test order while coverage is running,
+see [Why and coverage](why.md#what-the-recorder-can-see).

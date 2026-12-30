@@ -1,24 +1,22 @@
 """Observe environment, module, class and tracemalloc changes with local events."""
 
-import inspect
 import os
 import sys
 import threading
 import tracemalloc
 from collections import defaultdict
-from functools import wraps
-from types import ModuleType
+from types import FunctionType, MethodType, ModuleType
 
+from .cleanup import SUSPENDABLE, CleanupCalls
 from .index import AccessIndex
-from .instructions import LinePlan, operations
+from .instructions import operations, straight_reader
 
-_SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+_START_END = 4 if sys.version_info >= (3, 15) else 2
 _MEMORY = ("process", "tracemalloc")
 _SYS_SETTINGS = {name: ("process", "sys." + name) for name in ("path", "platform")}
 _MAX_EVENTS = 256
 _MAX_CODES = 4096
 _REPEATS_BEFORE_DISABLE = 2
-_WRITER_REPEATS_BEFORE_DISABLE = 64
 _ENV_REPEATS_BEFORE_DISABLE = 8
 
 
@@ -27,19 +25,9 @@ def _has_binding(space, name):
     return any(type(key) is str and key == name for key in space)
 
 
-def _event(callback):
-    @wraps(callback)
-    def capture(self, code, offset, *args):
-        if not self.active:
-            return
-        # A callback exception would otherwise escape inside the user's code.
-        try:
-            if threading.get_ident() == self.thread:
-                return callback(self, sys._getframe(1), code, offset, args)
-        except Exception:  # noqa: BLE001
-            self.state.limits.add("monitoring event skipped")
-
-    return capture
+def _owner(frame, receiver):
+    source, variable = receiver
+    return frame.f_locals.get(variable) if source == "local" else dict.get(frame.f_globals, variable)
 
 
 class Monitor:
@@ -54,23 +42,26 @@ class Monitor:
         self.targets = {}
         self.callbacks = {}
         self.operations = {}
+        self.memory = set()
         self.line_plans = {}
         self.line_tools = {}
-        self.pending_paths = {}
-        self.skipped_edge = None
         self.covered_calls = set()
+        self.implicit = set()
+        self.pending_calls = {}
+        self.cleanup = None
+        self.skipped_edge = None
+        self.skipped_source = self.skipped_target = None
+        self.skipped_others = {}
         self.running_codes = None
-        self.direct_lines = set()
         self.index = AccessIndex(self.codes)
         self.unread = {}
         self.planned_changes = None
         self.planned_readers = {}
+        self.direct_globals = {}
         self.reader_names = {}
         self.rearm = set()
+        self.linear = {}
         self.repeat_counts = {}
-        self.repeat_writer = None
-        self.repeat_offsets = set()
-        self.repeats_left = 0
         self.last_offsets = {}
         self.stores = set()
         self.paused_loads = defaultdict(set)
@@ -78,8 +69,9 @@ class Monitor:
         self.watching = set()
         self.reads = {}
         self.writes = {}
-        self.planned_env = set()
-        self.pending_env = set()
+        self.planned_env = {}
+        self.pending_env = {}
+        self.last_env = None
 
     def install(self):
         if not self.api:
@@ -91,26 +83,29 @@ class Monitor:
                 return
             self.api.use_tool_id(tool, "TraceFlow Why")
             self.tool = tool
+            self.cleanup = CleanupCalls(self)
+            self.peer_slots = tuple(i for i in range(6) if i != tool)
             events = self.api.events
-            self.read_events = events.INSTRUCTION | events.LINE | events.PY_RETURN | events.PY_START
+            self.linear_events = events.INSTRUCTION | events.PY_RETURN
             self.callbacks = {
-                events.PY_START: self._start, events.PY_RETURN: self._return,
-                events.C_RETURN: self._memory, events.INSTRUCTION: self._instruction,
-                events.LINE: self._line,
+                events.PY_START: self._start,
+                events.PY_RESUME: self._start,
+                events.PY_RETURN: self._return,
+                events.PY_YIELD: self._return,
+                events.CALL: self._segment_call,
+                events.C_RETURN: self._c_return,
+                events.C_RAISE: self._c_raise,
+                events.INSTRUCTION: self._instruction,
+                events.JUMP: self._branch,
             }
-            if sys.version_info < (3, 15):
-                self.confirm_events = events.INSTRUCTION | events.PY_RETURN | events.PY_YIELD
-                self.branch_events = 0
-                if hasattr(events, "BRANCH_LEFT"):
-                    edges = events.BRANCH_LEFT, events.BRANCH_RIGHT
-                else:
-                    edges = (events.BRANCH,)
-                for event in edges:
-                    self.branch_events |= event
-                    self.callbacks[event] = self._branch
-                self.read_events |= self.branch_events | events.JUMP | events.PY_YIELD
-                self.callbacks[events.JUMP] = self._branch
-                self.callbacks[events.PY_YIELD] = self._return
+            self.branch_events = 0
+            if hasattr(events, "BRANCH_LEFT"):
+                edges = events.BRANCH_LEFT, events.BRANCH_RIGHT
+            else:
+                edges = (events.BRANCH,)
+            for event in edges:
+                self.branch_events |= event
+                self.callbacks[event] = self._branch
             for event, callback in self.callbacks.items():
                 self.api.register_callback(tool, event, callback)
             self._index()
@@ -120,29 +115,41 @@ class Monitor:
 
     def _target(self, code, mask):
         key = id(code)
-        if key not in self.targets and len(self.targets) >= _MAX_CODES:
+        if key in self.memory:
+            mask |= self.api.events.CALL
+        if mask and len(self.targets) >= _MAX_CODES and key not in self.targets:
             self.state.limits.add("code limit")
             return
-        self.api.set_local_events(self.tool, code, mask)
-        self.codes[key] = code
+        extra = self.pending_calls[key].events if key in self.pending_calls else 0
+        self.api.set_local_events(self.tool, code, mask | extra)
         if mask:
             self.targets[key] = mask
+            self.codes[key] = code
         else:
             self.targets.pop(key, None)
 
+    def _retarget(self, key, code, mask):
+        if self.pending_calls and key in self.pending_calls:
+            self.api.set_local_events(self.tool, code, mask | self.pending_calls[key].events)
+        else:
+            self.api.set_local_events(self.tool, code, mask)
+        self.targets[key] = mask
+
     def _clear_targets(self):
+        self.cleanup.release()
         for key in self.targets:
             self.api.set_local_events(self.tool, self.codes[key], 0)
         self.targets.clear()
-        self.codes.clear()
-        self.operations.clear()
-        self.skipped_edge = None
-        self.line_plans.clear()
+        self.codes = {}
+        self.operations = {}
+        self.memory.clear()
+        self.line_plans = {}
         self.line_tools.clear()
-        self.pending_paths.clear()
         self.covered_calls.clear()
+        self.implicit.clear()
+        self.skipped_edge = None
+        self.skipped_others.clear()
         self.running_codes = None
-        self.direct_lines.clear()
         self.index = AccessIndex(self.codes)
         self.stores.clear()
         self.paused_loads.clear()
@@ -151,22 +158,31 @@ class Monitor:
         self.unread.clear()
         self.planned_changes = None
         self.planned_env.clear()
+        self.pending_env.clear()
+        self.last_env = None
         self.planned_readers.clear()
         self.reader_names.clear()
+        self.direct_globals.clear()
+        self.linear = {}
         self.rearm.clear()
         self.repeat_counts.clear()
-        self.repeat_writer = None
-        self.repeat_offsets.clear()
         self.last_offsets.clear()
 
     def _index(self):
+        previous = self.codes
+        operations = self.operations
+        plans = self.line_plans
+        linear = self.linear
+        receivers = self.index.receivers
         self._clear_targets()
         self.revision = self.state.revision
         env = type(os.environ)
         self.get = env.__getitem__.__code__
+        self.get_id = id(self.get)
         self._target(env.__setitem__.__code__, self.api.events.PY_RETURN)
         self._target(env.__delitem__.__code__, self.api.events.PY_RETURN)
         peers = self._other_tools()
+        spaces = {}
         for func, takes_class in self.index.functions(self.state):
             code = func.__code__
             key = id(code)
@@ -175,17 +191,33 @@ class Monitor:
                     continue
                 if len(self.codes) >= _MAX_CODES:
                     self.state.limits.add("code limit")
-                    return
+                    break
                 self.codes[key] = code
                 if "tracemalloc" in code.co_names or "_tracemalloc" in code.co_names:
+                    self.memory.add(key)
                     self._target(code, self.api.events.CALL)
-            if self.index.add(func, takes_class, self.state.module_classes) and key not in self.stores:
+            if self.index.add(func, takes_class, self.state.module_classes, spaces):
                 self.stores.add(key)
-                if not self._instructions(key, peers):
-                    self.pending_writers.add(key)
+
+        # A classmethod and a staticmethod can share code but load different receivers.
+        for key, exits in linear.items():
+            if (key not in self.stores and self.codes.get(key) is previous[key]
+                    and self.index.receivers.get(key) is receivers.get(key)):
+                self.linear[key] = exits
+        for key, actions in operations.items():
+            if self.codes.get(key) is previous[key] and self.index.receivers.get(key) is receivers.get(key):
+                self.operations[key] = actions
+                if key in plans:
+                    plan = plans[key]
+                    plan.reset()
+                    self.line_plans[key] = plan
+        for key in self.stores:
+            if not self._instructions(key, peers):
+                self.pending_writers.add(key)
 
     def _other_tools(self):
-        return [i for i in range(6) if i != self.tool and self.api.get_tool(i) is not None]
+        api = self.api
+        return [i for i in self.peer_slots if api.get_tool(i) is not None]
 
     def capture_limits(self):
         """Check for late listeners only when a failure needs a report."""
@@ -221,30 +253,54 @@ class Monitor:
     def _can_defer(self, key):
         """PY_START can repeat a coverage event for a body on the def line."""
         code = self.codes[key]
-        if code.co_flags & _SUSPENDABLE:
+        if code.co_flags & SUSPENDABLE:
             return False
         lines = code.co_lines()
         first = next(lines, None)
-        return (first and first[1] == 2 and next(lines, first)[2] != code.co_firstlineno
+        return (first and first[1] == _START_END and next(lines, first)[2] != code.co_firstlineno
                 and not self._already_running(key))
 
-    def _covered_events(self, key, entering):
-        code = self.codes[key]
+    def _direct_returns(self, exits, lines, other):
+        if not exits:
+            return not lines
+        # Sharing a return event early can suppress a peer's later line callbacks.
         events = self.api.events
-        if not entering and key not in self.line_plans and self._can_defer(key):
-            return events.PY_START
+        return len(exits) == 1 or not other & (events.PY_RETURN | events.PY_START)
+
+    def _tracking_events(self, key, peers, entering):
+        events = self.api.events
+        other, lines = self._peer_masks(key, peers) if peers else (0, 0)
+        if other & events.INSTRUCTION:
+            self.state.limits.add("instruction events busy")
+            return 0
+        if lines:
+            self.line_tools[key] = lines
+        else:
+            self.line_tools.pop(key, None)
         plan = self.line_plans.get(key)
         if plan is None:
-            plan = LinePlan(events, self.branch_events)
-            self.operations[key] = self._operations(code, key, plan)
-            if plan.mask == events.LINE:
-                self.direct_lines.add(key)
-                return events.INSTRUCTION | events.LINE
+            code = self.codes[key]
+            if key in self.linear and self._direct_returns(self.linear[key], lines, other):
+                return self.linear_events
+            if not lines and key not in self.stores and straight_reader(code):
+                self.linear[key] = None
+                return self.linear_events
+            if not entering and self._can_defer(key):
+                self.linear.pop(key, None)
+                return events.PY_START
+            self.operations[key], plan = self._operations(code, key, (events, self.branch_events))
+            if (plan.exits and key not in self.stores
+                    and self._direct_returns(plan.exits, lines, other)):
+                self.linear[key] = plan.exits
+                return self.linear_events
+            plan.guard_returns(events, entering)
             self.line_plans[key] = plan
-        return events.INSTRUCTION | plan.mask
+            self.linear.pop(key, None)
+        if plan.abrupt and other & plan.mask:
+            plan.shared = True
+        return plan.mask
 
-    def _shared_events(self, key, peers, entering):
-        """Choose local events without reactivating lines another tool has disabled."""
+    def _peer_masks(self, key, peers):
         events = self.api.events
         other = 0
         lines = 0
@@ -253,54 +309,40 @@ class Monitor:
             other |= active
             if active & (events.LINE | events.PY_START):
                 lines |= 1 << tool
-        if lines:
-            self.line_tools[key] = lines
-        if other & events.INSTRUCTION:
-            self.state.limits.add("instruction events busy")
-            return 0
-        mask = events.INSTRUCTION
-        if sys.version_info < (3, 15):
-            if key in self.direct_lines:
-                mask |= events.LINE
-            elif other & events.LINE:
-                mask = self._covered_events(key, entering)
-            elif other & events.PY_START:
-                return mask | events.LINE | events.PY_START
-        if len(peers) > 1 and other & events.PY_START and other & events.LINE:
-            mask |= events.PY_START
-        return mask
+        return other, lines
 
     def _instructions(self, key, peers, entering=False):
-        """Request PY_START only during setup so a second line tool cannot mask instructions."""
+        """Re-enable only our own local callbacks. Other tools may have disabled individual sites."""
         events = self.api.events
-        if self.line_tools:
-            self.line_tools.pop(key, None)
-        mask = self._shared_events(key, peers, entering) if peers else events.INSTRUCTION
+        mask = self._tracking_events(key, peers, entering)
         if not mask:
             return False
         code = self.codes[key]
         current = self.targets.get(key, 0)
         if current & events.INSTRUCTION:
-            self.api.set_local_events(self.tool, code, current & ~events.INSTRUCTION)
-            if current & self.read_events == mask:
-                self.api.set_local_events(self.tool, code, current)
+            extra = self.pending_calls[key].events if key in self.pending_calls else 0
+            reset = events.INSTRUCTION
+            # A hot reader can silence its own return or branch as well as the load.
+            if key in self.rearm:
+                reset |= events.PY_RETURN if key in self.linear else self.branch_events | events.JUMP
+            self.api.set_local_events(self.tool, code, (current & ~reset) | extra)
+            if current == mask:
+                self.api.set_local_events(self.tool, code, current | extra)
                 return True
-        mask |= current & ~self.read_events
         self._target(code, mask)
-        if key not in self.targets:
-            return False
-        if mask & events.PY_START and mask & events.INSTRUCTION:
-            self._target(code, mask & ~events.PY_START)
-            if mask & events.LINE:
-                self.direct_lines.add(key)
-                if key in self.line_plans:
-                    del self.line_plans[key]
-                    self.operations.pop(key, None)
-        return True
+        return key in self.targets
 
-    def _unwatch(self, key):
-        self._target(self.codes[key], self.targets[key] & ~self.read_events)
+    def _unwatch(self, key, rearm=False):
+        code = self.codes[key]
+        if key in self.memory or key in self.pending_calls:
+            self._target(code, 0)
+        else:
+            self.api.set_local_events(self.tool, code, 0)
+            del self.targets[key]
+        self.implicit.discard(key)
         self.watching.remove(key)
+        if rearm:
+            self.rearm.add(key)
 
     def begin(self):
         self.phase = "setup"
@@ -310,6 +352,8 @@ class Monitor:
         if self.tool is None:
             return
         self.running_codes = None
+        if self.pending_calls:
+            self.cleanup.release()
         if self.state.revision != self.revision:
             self._index()
         self.thread = threading.get_ident()
@@ -321,25 +365,17 @@ class Monitor:
             self.active = True
             return
         self.skipped_edge = None
-        self.repeat_writer = None
         self.last_offsets.clear()
         # A read cannot connect two tests until a change has survived teardown.
         self._watch_readers(changed)
         self.active = True
 
     def _reset_coverage(self):
-        """Forget interrupted paths and check for newly attached listeners on the next call."""
-        self.pending_paths.clear()
         for key in self.covered_calls:
-            current = self.targets.get(key, 0)
-            if not current & self.read_events:
-                continue
-            code = self.codes[key]
-            if not self._can_defer(key):
-                self._retry(key, self.read_events)
-            else:
-                self._target(code, (current & ~self.read_events) | self.api.events.PY_START)
+            plan = self.line_plans[key]
+            plan.frame = plan.parents = None
         self.covered_calls.clear()
+        self.implicit.clear()
 
     def _watch_readers(self, changed):
         if self.planned_changes == changed.keys():
@@ -347,10 +383,14 @@ class Monitor:
         else:
             to_enable = self._select_readers(changed)
             to_enable.update(self.rearm & self.watching)
+        self.last_env = None
         self.pending_env = self.planned_env.copy()
-        self.env_repeats = _ENV_REPEATS_BEFORE_DISABLE
-        if bool(self.pending_env) != (id(self.get) in self.targets):
-            self._target(self.get, self.api.events.PY_START if self.pending_env else 0)
+        if self.pending_env:
+            self.env_repeats = _ENV_REPEATS_BEFORE_DISABLE
+            if self.get_id not in self.targets:
+                self._target(self.get, self.api.events.PY_START)
+        elif self.get_id in self.targets:
+            self._target(self.get, 0)
         self.unread = self.planned_readers.copy()
         if to_enable or self.pending_writers:
             peers = self._other_tools()
@@ -358,12 +398,16 @@ class Monitor:
                 if self._instructions(key, peers):
                     self.pending_writers.remove(key)
             for key in to_enable:
-                if self._instructions(key, peers):
-                    self.watching.add(key)
-                else:
+                if (not peers and key not in self.targets and key in self.linear
+                        and key not in self.line_tools and len(self.targets) < _MAX_CODES):
+                    self.api.set_local_events(self.tool, self.codes[key], self.linear_events)
+                    self.targets[key] = self.linear_events
+                elif not self._instructions(key, peers):
                     if key in self.watching:
                         self._unwatch(key)
                     self.planned_changes = None
+                    continue
+                self.watching.add(key)
         if self.rearm:
             self.repeat_counts = dict.fromkeys(self.rearm, _REPEATS_BEFORE_DISABLE)
             self.rearm.clear()
@@ -374,18 +418,23 @@ class Monitor:
         self.planned_env.clear()
         self.planned_readers.clear()
         self.reader_names.clear()
+        self.direct_globals.clear()
         watch = set()
         shared = {}
         for resource in changed:
             if resource[0] == "env":
-                self.planned_env.add(resource[1])
+                self.planned_env[resource[1]] = resource
             elif resource[0] in ("global", "class") or resource in _SYS_SETTINGS.values():
                 readers = self.index.readers(*resource)
-                name = resource[1].rpartition(".")[2]
+                module, _, name = resource[1].rpartition(".")
                 self.planned_readers.setdefault(name, {})[resource] = readers
                 direct, attributes = readers
                 if direct:
                     watch.update(direct)
+                if direct and len(self.planned_readers[name]) == 1:
+                    self.direct_globals[name] = module, resource
+                else:
+                    self.direct_globals.pop(name, None)
                 if attributes:
                     shared[id(attributes)] = attributes
                 for key in self.paused_loads.pop(name, ()):
@@ -401,58 +450,55 @@ class Monitor:
         self.planned_changes = set(changed)
         return watch - self.watching
 
-    def _record(self, frame, key, read, line=None, name=None, filename=None):
-        bindings = self.unread.get(name, ())
-        if name is None:
-            pending = key in self.state.changes and key not in self.reads and key not in self.writes
-        else:
-            pending = key in bindings
-        if read and not pending:
-            return
+    def _record(self, frame, key, read, line=None, filename=None):
         if len(self.reads) + len(self.writes) >= _MAX_EVENTS:
             self.state.limits.add("event limit")
-            return
-        while frame:
-            if filename and line:
-                site = {"file": filename, "line": line}
-            else:
+            return False
+        if filename and line:
+            site = {"file": filename, "line": line}
+        else:
+            while frame:
                 site = self.state.sources.location(frame, line)
-            if site:
-                info = {"phase": self.phase, "site": site}
-                if self.fixture:
-                    info["fixture"] = self.fixture
-                target = self.reads if read else self.writes
-                target[key] = info
-                if bindings and pending:
-                    if len(bindings) == 1:
-                        del self.unread[name]
-                        self.skipped_edge = None
-                    else:
-                        if bindings is self.planned_readers[name]:
-                            bindings = bindings.copy()
-                            self.unread[name] = bindings
-                        del bindings[key]
-                return
-            frame = frame.f_back
-            line = None
+                if site:
+                    break
+                frame = frame.f_back
+                line = None
+            else:
+                return False
+        info = {"phase": self.phase, "site": site}
+        if self.fixture:
+            info["fixture"] = self.fixture
+        target = self.reads if read else self.writes
+        target[key] = info
+        return True
 
     def _environment(self, frame, code):
         args = frame.f_locals
-        name = args.get("key")
+        try:
+            name = args["key"]
+            if code is self.get and name is self.last_env:
+                return
+            if args["self"] is not os.environ:
+                return
+        except KeyError:
+            return
         if type(name) is bytes:
             name = os.fsdecode(name)
-        if type(name) is not str or args.get("self") is not os.environ:
+        if type(name) is not str:
             return
-        if os.name == "nt":
+        if os.name == "nt" and name not in self.planned_env:
             name = name.upper()
-        if name == "PYTEST_CURRENT_TEST" or (code is self.get and name not in self.pending_env):
-            return
-        if self.state.env_names and name not in self.state.env_names:
-            return
-        key = ("env", name)
-        self._record(frame.f_back, key, code is self.get)
-        if key in self.reads or key in self.writes:
-            self.pending_env.discard(name)
+        read = code is self.get
+        if read:
+            key = self.pending_env.get(name)
+            if key is None:
+                return
+        else:
+            if name == "PYTEST_CURRENT_TEST" or (self.state.env_names and name not in self.state.env_names):
+                return
+            key = ("env", name)
+        if self._record(frame.f_back, key, read) and self.pending_env.pop(name, None) is not None:
+            self.last_env = name
 
     def _start(self, code, offset):
         if not self.active:
@@ -460,41 +506,262 @@ class Monitor:
         try:
             if threading.get_ident() != self.thread:
                 return
-            if code is not self.get:
-                self._instructions(id(code), self._other_tools(), entering=True)
-            elif self.pending_env:
-                self._environment(sys._getframe(1), code)
-            else:
-                self.env_repeats -= 1
-                if not self.env_repeats:
-                    self._target(code, 0)
+            if code is self.get:
+                if self.pending_env:
+                    self._environment(sys._getframe(1), code)
+                else:
+                    self.env_repeats -= 1
+                    if not self.env_repeats:
+                        self._target(code, 0)
+                return
+            key = id(code)
+            if (not self.targets[key] & self.api.events.INSTRUCTION
+                    and not self._instructions(key, self._other_tools(), entering=True)):
+                return
+            plan = self.line_plans.get(key)
+            if plan:
+                if plan.frame is not None or plan.parents:
+                    self._switch(plan, sys._getframe(1))
+                if plan.abrupt and not plan.shared:
+                    self.cleanup.refresh(key)
+                window = plan.first if not offset else plan.window(offset + 2)
+                if window and (window.only_read is None or window.only_read in self.unread):
+                    self._begin_segment(plan, sys._getframe(1), offset, window)
+                    self.covered_calls.add(key)
+                else:
+                    plan.frame = None
         except Exception:  # noqa: BLE001
             self.state.limits.add("monitoring event skipped")
 
-    @_event
-    def _return(self, frame, code, offset, args):
-        key = id(code)
-        if key in self.line_plans:
-            self.covered_calls.add(key)
-            if self.unread:
-                self._instruction(code, offset, frame)
-            return self.api.DISABLE
-        return self._environment(frame, code)
+    def _restore_loads(self, key):
+        """Recover our next instruction after another collector masked a receiver."""
+        events = self.api.events
+        other, _ = self._peer_masks(key, self._other_tools())
+        if not other & events.INSTRUCTION:
+            self._retry(key, events.INSTRUCTION)
 
-    @_event
-    def _memory(self, frame, code, offset, args):
-        func, _ = args
-        if func is tracemalloc.start or func is tracemalloc.stop:
-            self._record(frame, _MEMORY, False)
-        elif func is tracemalloc.is_tracing:
-            self._record(frame, _MEMORY, True)
+    def _return(self, code, offset, value):
+        if not self.active:
+            return
+        try:
+            if threading.get_ident() != self.thread:
+                return
+            key = id(code)
+            if (self.pending_calls and key in self.pending_calls
+                    and not self.cleanup.returned(key, sys._getframe(1).f_back)):
+                return
+            if key in self.linear:
+                exits = self.linear[key]
+                if exits:
+                    event = exits.get(offset)
+                    if event:
+                        if event[1] in self.unread:
+                            self._access(sys._getframe(1), *event)
+                            return
+                        if not self.unread or self.unread.keys().isdisjoint(code.co_names):
+                            self._unwatch(key, rearm=True)
+                            return
+                        self.rearm.add(key)
+                    return None if key in self.pending_calls else self.api.DISABLE
+                names = code.co_names
+                if self.unread and (names[0] in self.unread if len(names) == 1
+                                    else not self.unread.keys().isdisjoint(names)):
+                    self._linear_return(sys._getframe(1), code, key)
+                elif key in self.repeat_counts:
+                    self._unwatch(key, rearm=True)
+                else:
+                    self.repeat_counts[key] = 1
+                return
+            plan = self.line_plans.get(key)
+            if plan and plan.frame is None and not plan.parents and (plan.entry or not plan.first):
+                if plan.return_sites:
+                    self._retarget(key, code, self.targets[key] & ~plan.witness)
+                return
+            if plan:
+                if not plan.direct or not plan.cursor or plan.parents:
+                    self._through(plan, sys._getframe(1), offset)
+                if plan.implicit and not plan.parents:
+                    self.implicit.discard(key)
+                plan.frame = None
+            else:
+                self._environment(sys._getframe(1), code)
+        except Exception:  # noqa: BLE001
+            self.state.limits.add("monitoring event skipped")
+
+    def _linear_return(self, frame, code, key):
+        events = self.operations.get(key)
+        if events is None:
+            events = self._operations(code, key)
+            self.operations[key] = events
+        delivered = self.last_offsets.pop(key, None) == id(frame)
+        for read, name, receiver, filename, line in events.values():
+            if name not in self.unread:
+                continue
+            if receiver:
+                if delivered:
+                    continue
+                if not self._same_owner(frame, receiver, id(_owner(frame, receiver))):
+                    continue
+            self._access(frame, read, name, receiver, filename, line)
+        if not delivered:
+            self._restore_loads(key)
+
+    def _same_owner(self, frame, receiver, identity):
+        if receiver[0] != "global":
+            return True
+        module = dict.get(frame.f_globals, "__name__")
+        if type(module) is not str:
+            return False
+        resource = "global", module + "." + receiver[1]
+        return resource not in self.writes and self.state.matches_owner(module, resource, identity)
+
+    def _verify_owners(self, plan, frame):
+        before = len(plan.owners)
+        for receiver, identity in tuple(plan.owners.items()):
+            if not self._same_owner(frame, receiver, identity):
+                del plan.owners[receiver]
+        if len(plan.owners) != before:
+            self._restore_loads(id(frame.f_code))
+
+    def _switch(self, plan, frame):
+        """Save only cursor information for active calls of this same function."""
+        current = id(frame)
+        if plan.frame == current:
+            return
+        prior = plan.parents or {}
+        parents = {}
+        caller = frame.f_back
+        while caller:
+            if caller.f_code is frame.f_code:
+                identity = id(caller)
+                if identity == plan.frame:
+                    self._through(plan, caller, caller.f_lasti)
+                    parents[identity] = plan.cursor, plan.start, plan.limit, plan.owners
+                elif identity in prior:
+                    parents[identity] = prior[identity]
+            caller = caller.f_back
+        plan.parents = parents or None
+        if current in prior:
+            self.skipped_edge = None
+            plan.cursor, plan.start, plan.limit, plan.owners = prior[current]
+            plan.frame = current
+        else:
+            plan.frame = None
+
+    def _begin_segment(self, plan, frame, start, window):
+        self.skipped_edge = None
+        plan.frame = id(frame)
+        plan.start = start
+        plan.cursor, plan.limit, _ = window
+        if plan.implicit:
+            self.implicit.add(id(frame.f_code))
+        if plan.loads:
+            plan.owners = {r: id(_owner(frame, r)) for r, _ in plan.loads.values()}
+
+    def _through(self, plan, frame, offset):
+        if plan.frame != id(frame):
+            if plan.frame is not None or plan.parents:
+                self._switch(plan, frame)
+                if plan.frame is not None:
+                    return self._through(plan, frame, offset)
+            if plan.entry or not plan.first or offset > plan.first.limit:
+                return
+            self._begin_segment(plan, frame, 0, plan.first)
+            if plan.owners and plan.operator is not None and plan.operator < offset:
+                plan.owners.clear()
+            elif plan.owners and next(iter(plan.loads)) < offset:
+                self._verify_owners(plan, frame)
+            self.covered_calls.add(id(frame.f_code))
+        if plan.handlers:
+            for target in reversed(plan.handlers):
+                if plan.start < target <= offset:
+                    window = plan.window(target)
+                    if not window:
+                        return
+                    plan.start = target
+                    plan.cursor, plan.limit, _ = window
+                    break
+        if offset > plan.limit:
+            return
+        while plan.cursor < len(plan.offsets) and plan.offsets[plan.cursor] < offset:
+            at = plan.offsets[plan.cursor]
+            plan.cursor += 1
+            read, name, receiver, filename, line = plan.actions[at]
+            if read and name not in self.unread:
+                continue
+            if receiver is None and not read and plan.owners:
+                plan.owners.pop(("global", name), None)
+            if receiver is None or plan.owners.get(receiver) == id(_owner(frame, receiver)):
+                self._access(frame, bool(read), name, receiver, filename, line)
+
+    def _segment_call(self, code, offset, func, first):
+        if not self.active:
+            return
+        try:
+            if threading.get_ident() != self.thread:
+                return
+            key = id(code)
+            plan = self.line_plans.get(key)
+            if not plan and type(func) is not FunctionType and type(func) is not MethodType:
+                return
+            return self._at_call(sys._getframe(1), key, plan, offset, func, first)
+        except Exception:  # noqa: BLE001
+            self.state.limits.add("monitoring event skipped")
+
+    def _at_call(self, frame, key, plan, offset, func, first):
+        guard = plan and plan.abrupt and not plan.shared
+        if key in self.pending_calls and not guard:
+            call = self.pending_calls[key]
+            if call.depth:
+                self.cleanup.watch(frame, func, first, call)
+            elif key not in self.targets and (type(func) is FunctionType or type(func) is MethodType):
+                self.cleanup.resume_after_call(key, call)
+            if not self.targets.get(key, 0) & self.api.events.CALL:
+                return
+        if plan:
+            if not guard and offset not in plan.calls and key not in self.memory and key not in self.pending_calls:
+                return self.api.DISABLE
+            missed = (plan.handlers and plan.frame == id(frame) and
+                      plan.cursor < len(plan.offsets) and plan.offsets[plan.cursor] < offset <= plan.limit)
+            if plan.frame is not None or plan.parents or (not plan.entry and plan.first):
+                self._through(plan, frame, offset)
+            if guard:
+                self.cleanup.watch(frame, func, first)
+            if missed:
+                other, _ = self._peer_masks(key, self._other_tools())
+                if not other & self.api.events.INSTRUCTION:
+                    self._retry(key, self.api.events.INSTRUCTION)
+
+    def _c_raise(self, code, offset, func, first):
+        if self.active and threading.get_ident() == self.thread:
+            try:
+                self.cleanup.after_c_call(id(code))
+            except Exception:  # noqa: BLE001
+                self.state.limits.add("monitoring event skipped")
+
+    def _c_return(self, code, offset, func, first):
+        if not self.active:
+            return
+        try:
+            if threading.get_ident() != self.thread:
+                return
+            key = id(code)
+            self.cleanup.after_c_call(key)
+            if key not in self.memory:
+                return
+            if func is tracemalloc.start or func is tracemalloc.stop:
+                self._record(sys._getframe(1), _MEMORY, False)
+            elif (func is tracemalloc.is_tracing and _MEMORY in self.state.changes
+                  and _MEMORY not in self.reads and _MEMORY not in self.writes):
+                self._record(sys._getframe(1), _MEMORY, True)
+        except Exception:  # noqa: BLE001
+            self.state.limits.add("monitoring event skipped")
 
     def _attribute_resource(self, frame, receiver, name, read):
-        source, variable = receiver
-        owner = frame.f_locals.get(variable) if source == "local" else dict.get(frame.f_globals, variable)
+        owner = _owner(frame, receiver)
         if type(owner) is type:
             return self._class_resource(owner, name, read)
-        if type(owner) is not ModuleType or source != "global":
+        if type(owner) is not ModuleType or receiver[0] != "global":
             return None
         if read is None and not _has_binding(vars(owner), name):
             return None
@@ -549,165 +816,234 @@ class Monitor:
         filename = self.state.sources.relative(code.co_filename)
         return operations(code, self.index.receivers.get(key), filename, plan)
 
-    def _prior_pending(self, prior):
-        return any(name in self.unread for name, _ in prior)
-
-    def _instruction(self, code, offset, frame=None):
+    def _instruction(self, code, offset):
         if not self.active:
             return
         try:
             if threading.get_ident() != self.thread:
                 return
-            if code is self.repeat_writer and offset in self.repeat_offsets:
-                if self.repeats_left:
-                    self.repeats_left -= 1
-                    return
-                self.pending_writers.add(id(code))
-                return self.api.DISABLE
             key = id(code)
+            if self.pending_calls and self.cleanup.resumed(key):
+                return
+            if self.line_plans:
+                plan = self.line_plans.get(key)
+                if plan:
+                    event = plan.actions.get(offset)
+                    frame = sys._getframe(1)
+                    if plan.direct and event and plan.frame == id(frame) and plan.direct in self.unread:
+                        plan.cursor = 1
+                        self._access(frame, *event)
+                        if plan.return_sites and not plan.parents:
+                            self._retarget(key, code, self.targets[key] & ~plan.witness)
+                            plan.frame = None
+                        return
+                    return self._follow(plan, frame, key, offset, event)
             events = self.operations.get(key)
             if events is None:
                 events = self._operations(code, key)
                 self.operations[key] = events
-            if self.line_plans:
-                plan = self.line_plans.get(key)
-                if plan:
-                    if key in self.pending_paths:
-                        self._confirm(frame or sys._getframe(1), key, offset)
-                    path = plan.fallthrough.get(offset)
-                    if path:
-                        self._arm(code, frame or sys._getframe(1), path)
             event = events.get(offset)
             if not event:
                 return self.api.DISABLE
-            read, name, receiver, prior, filename, line_offset = event
-            if read and key in self.watching:
-                if self.unread and offset > self.last_offsets.get(key, -1):
-                    self.last_offsets[key] = offset
-                elif not self._reader_needed(key, frame):
-                    self._unwatch(key)
-                    self.rearm.add(key)
-                    return
-                elif name not in self.unread and (prior is None or not self._prior_pending(prior)):
-                    repeats = self.repeat_counts.get(key, 0)
-                    if repeats < _REPEATS_BEFORE_DISABLE:
-                        self.repeat_counts[key] = repeats + 1
-                        return
+            read, name, receiver, filename, line = event
+            if name not in self.unread:
+                if name in self.planned_readers and self.linear.get(key):
                     self.rearm.add(key)
                     return self.api.DISABLE
-            if read and prior is None and name not in self.unread:
-                # A writer can still change the next test, even after every read is known.
-                if name in self.planned_readers:
-                    if code is self.repeat_writer:
-                        self.repeat_offsets.add(offset)
-                    elif key in self.stores and key not in self.line_plans:
-                        self.repeat_writer = code
-                        self.repeat_offsets = {offset}
-                        self.repeats_left = _WRITER_REPEATS_BEFORE_DISABLE
-                    return
-                self.paused_loads[name].add(key)
-                return self.api.DISABLE
-            line = None if line_offset is None else code.co_firstlineno + line_offset
-            self._access(frame or sys._getframe(1), read, name, receiver, prior, filename, line)
+                return self._skip_read(key, name)
+            frame = sys._getframe(1)
+            self._access(frame, read, name, receiver, filename, line)
+            if receiver and name in self.unread:
+                self.last_offsets[key] = id(frame)
+            if key in self.repeat_counts and (not self.unread or self.unread.keys().isdisjoint(code.co_names)):
+                self._unwatch(key, rearm=True)
         except Exception:  # noqa: BLE001
             self.state.limits.add("monitoring event skipped")
 
-    def _access(self, frame, read, name, receiver, prior, filename=None, line=None):
-        if receiver is None or prior is not None:
-            module = frame.f_globals.get("__name__")
+    def _follow(self, plan, frame, key, offset, event):
+        if plan.abrupt:
+            if self.targets[key] != plan.mask:
+                self._target(frame.f_code, plan.mask)
+                self.cleanup.refresh(key)
+            if offset in plan.handlers:
+                if self.pending_calls:
+                    self.cleanup.release(id(frame))
+                window = plan.window(offset)
+                if window:
+                    self._begin_segment(plan, frame, offset, window)
+                    self.covered_calls.add(key)
+        if plan.frame is not None or plan.parents or (not plan.entry and plan.first) or plan.loads or plan.abrupt:
+            self._through(plan, frame, offset)
+            owner = plan.loads and plan.loads.get(offset)
+            if owner:
+                receiver, attribute = owner
+                plan.owners[receiver] = id(_owner(frame, receiver))
+            if not event:
+                return None if owner or (plan.abrupt and offset in plan.handlers) else self.api.DISABLE
+            if plan.cursor < len(plan.offsets) and plan.offsets[plan.cursor] == offset:
+                plan.cursor += 1
+            if offset in plan.split and plan.owners.get(event[2]) != id(_owner(frame, event[2])):
+                return
+            if plan.owners and event[2] is None and not event[0]:
+                plan.owners.pop(("global", event[1]), None)
+            if owner and event[1] not in self.unread:
+                if plan.guarded and key in self.watching and attribute is not None and attribute not in self.unread:
+                    self.rearm.add(key)
+                    return self.api.DISABLE
+                return
+        if not event:
+            return self.api.DISABLE
+        read, name, receiver, filename, line = event
+        if read and key in self.watching:
+            if self.unread and offset > self.last_offsets.get(key, -1):
+                self.last_offsets[key] = offset
+            elif not self._reader_needed(key, frame):
+                self._unwatch(key, rearm=True)
+                return
+            elif name not in self.unread:
+                repeats = self.repeat_counts.get(key, 0)
+                if repeats < _REPEATS_BEFORE_DISABLE:
+                    self.repeat_counts[key] = repeats + 1
+                    return
+                self.rearm.add(key)
+                return self.api.DISABLE
+        if read and name not in self.unread:
+            return self._skip_read(key, name)
+        self._access(frame, read, name, receiver, filename, line)
+
+    def _skip_read(self, key, name):
+        # A writer can still change the next test, even after every read is known.
+        if name not in self.planned_readers:
+            self.paused_loads[name].add(key)
+            return self.api.DISABLE
+
+    def _access(self, frame, read, name, receiver, filename, line):
+        if self.implicit and (len(self.implicit) > 1 or id(frame.f_code) not in self.implicit):
+            parent = frame.f_back
+            while parent:
+                key = id(parent.f_code)
+                if key in self.implicit:
+                    plan = self.line_plans[key]
+                    if plan.frame == id(parent) or plan.parents and id(parent) in plan.parents:
+                        self._through(plan, parent, parent.f_lasti)
+                        break
+                parent = parent.f_back
+        if receiver is None:
+            space = frame.f_globals
+            module = dict.get(space, "__name__")
             owner = sys.modules.get(module) if type(module) is str else None
-            if type(owner) is ModuleType and vars(owner) is frame.f_globals:
-                if prior is not None:
-                    for binding, previous in prior:
-                        if binding in self.unread:
-                            key = ("global", module + "." + binding)
-                            self._record(frame, key, True, previous, binding, filename)
-                if receiver is None and name is not None:
-                    if read is None and not _has_binding(frame.f_globals, name):
-                        return
-                    self._record(frame, ("global", module + "." + name), read, line, name, filename)
-        if receiver is not None and (not read or name in self.unread):
+            if type(owner) is not ModuleType or owner.__dict__ is not space:
+                return
+            if read is None and not _has_binding(space, name):
+                return
+            single = self.direct_globals.get(name)
+            if read and single and single[0] == module:
+                if name in self.unread and self._record(frame, single[1], read, line, filename):
+                    del self.unread[name]
+                    self.skipped_edge = None
+                return
+            resource = "global", module + "." + name
+        else:
+            if read and name not in self.unread:
+                return
             resource = self._attribute_resource(frame, receiver, name, read)
-            if resource is not None:
-                self._record(frame, resource, read, line, name, filename)
+            if resource is None:
+                return
+        bindings = self.unread.get(name, ())
+        pending = resource in bindings
+        if read and not pending:
+            return
+        if not self._record(frame, resource, read, line, filename) or not pending:
+            return
+        if len(bindings) == 1:
+            del self.unread[name]
+            self.skipped_edge = None
+        else:
+            if bindings is self.planned_readers[name]:
+                bindings = bindings.copy()
+                self.unread[name] = bindings
+            del bindings[resource]
 
     def _branch(self, code, offset, destination):
-        if not self.active:
-            return
         try:
-            skip = self.skipped_edge
-            if skip and skip[0] is code and skip[1] == offset and skip[2] == destination and not self.pending_paths:
+            if self.skipped_edge is code:
+                if self.skipped_source == offset:
+                    if self.skipped_target == destination:
+                        return
+                elif self.skipped_others.get(offset) == destination:
+                    return
+            if not self.active:
                 return
             if threading.get_ident() != self.thread:
                 return
             key = id(code)
             plan = self.line_plans[key]
-            path = plan.destinations.get(destination)
-            if key in self.pending_paths:
-                self._confirm(sys._getframe(1), key, offset)
-            if path:
-                self._arm(code, sys._getframe(1), path)
-            elif offset in plan.paired_branches:
-                if self._path_needed(plan.paired_branches[offset]):
-                    self.skipped_edge = code, offset, destination
+            if plan.direct and plan.frame is None and not plan.parents and key in self.watching:
+                if plan.direct not in self.unread:
+                    self._unwatch(key, rearm=True)
                     return
+                window = plan.single if plan.lower < destination <= plan.offsets[0] else None
+                enabled = window is not None
+            else:
+                if plan.frame is not None or plan.parents or (not plan.entry and plan.first):
+                    if not plan.direct or not plan.cursor or plan.parents:
+                        source = plan.aliases.get(offset, offset) if plan.aliases else offset
+                        self._through(plan, sys._getframe(1), source)
+                    if plan.implicit and not plan.parents:
+                        self.implicit.discard(key)
+                    plan.frame = None
+                elif key in self.watching and not self._reader_needed(key, None):
+                    self._unwatch(key, rearm=True)
+                    return
+                window = plan.window(destination)
+                enabled = window and plan.needed(window, self.unread)
+            if enabled:
+                self._begin_segment(plan, sys._getframe(1), destination, window)
                 self.covered_calls.add(key)
-            return self.api.DISABLE
+                if plan.abrupt and not plan.shared:
+                    self.cleanup.refresh(key)
+                if plan.limit in plan.return_sites and not self.targets[key] & self.api.events.PY_RETURN:
+                    self._retarget(key, code, self.targets[key] | plan.witness)
+                if plan.silent and plan.limit in plan.silent:
+                    self._retry(key, plan.trailing)
+                    plan.silent = None
+                return
+            source = plan.aliases.get(offset, offset) if plan.aliases else offset
+            if (window and plan.guarded and key in self.watching and not plan.exits
+                    and (plan.loads or key in self.rearm)
+                    and source not in plan.paired and source not in plan.ends):
+                self.rearm.add(key)
+                return self.api.DISABLE
+            if not window and source not in plan.paired and (plan.guarded or source not in plan.ends):
+                if source in plan.ends:
+                    if len(plan.ends) == 1:
+                        plan.silent = plan.ends
+                    elif plan.silent is None:
+                        plan.silent = {source}
+                    else:
+                        plan.silent.add(source)
+                return self.api.DISABLE
+            if (plan.entry or not plan.first) and not plan.parents:
+                if self.skipped_edge is not code:
+                    self.skipped_others.clear()
+                    self.skipped_source = offset
+                    self.skipped_target = destination
+                    self.skipped_edge = code
+                elif self.skipped_source == offset:
+                    self.skipped_target = destination
+                else:
+                    self.skipped_others[offset] = destination
         except Exception:  # noqa: BLE001
             self.state.limits.add("monitoring event skipped")
-
-    def _path_needed(self, path):
-        if self.unread:
-            start, _, reads = path
-            for op in reads:
-                if op.offset >= start and op.argval in self.unread:
-                    return True
-        return False
-
-    def _arm(self, code, frame, path):
-        """Restore the next instruction or exit as a witness without retaining the caller."""
-        key = id(code)
-        self.covered_calls.add(key)
-        if not self._path_needed(path):
-            return
-        self.pending_paths[key] = id(frame), path
-        self._retry(key, self.confirm_events)
 
     def _retry(self, key, mask):
         current = self.targets.get(key, 0)
         if current & mask:
             code = self.codes[key]
+            if key in self.pending_calls:
+                current |= self.pending_calls[key].events
             self.api.set_local_events(self.tool, code, current & ~mask)
             self.api.set_local_events(self.tool, code, current)
-
-    def _confirm(self, frame, key, offset):
-        """Credit only loads the same frame has passed. A line callback can raise before a load."""
-        owner, (start, end, reads) = self.pending_paths[key]
-        if owner != id(frame) or not start <= offset <= end:
-            del self.pending_paths[key]
-            self._retry(key, self.read_events)
-            return
-        if offset >= reads[-1].offset:
-            del self.pending_paths[key]
-        for op in reads:
-            if op.offset >= offset:
-                break
-            if op.offset >= start and op.argval in self.unread:
-                self._access(frame, True, None, None, ((op.argval, op.positions.lineno),))
-
-    @_event
-    def _line(self, frame, code, line, unused):
-        """Keep LINE active through the real instruction, even if another tool disables its callback."""
-        key = id(code)
-        if key not in self.operations:
-            self.operations[key] = self._operations(code, key)
-        event = self.operations[key].get(frame.f_lasti)
-        if event:
-            read, name = event[:2]
-            if not read or name in self.unread:
-                return
-            self.covered_calls.add(key)
-        return self.api.DISABLE
 
     def close(self):
         self.active = False
@@ -719,3 +1055,5 @@ class Monitor:
             finally:
                 self.api.free_tool_id(self.tool)
                 self.tool = None
+                self.callbacks.clear()
+                self.cleanup = None

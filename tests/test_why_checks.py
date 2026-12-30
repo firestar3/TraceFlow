@@ -5,6 +5,7 @@ import sys
 import tempfile
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -320,6 +321,29 @@ class MonitoringTests(unittest.TestCase):
                 self.assertEqual(os.environ[second[1]], "20")
                 self.assertEqual(set(self.monitor.reads), {key})
                 self.monitor.active = False
+
+    def test_environment_read_waits_for_a_recorded_site_and_ignores_replaced_values(self):
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+        rate = "env", "TF_RETRY_RATE"
+        fee = "env", "TF_REPLACED_FEE"
+        self.state.changes = {rate: object(), fee: object()}
+        with patch.dict(os.environ, {rate[1]: "10", fee[1]: "5"}):
+            self.monitor.begin()
+            with patch("traceflow._why.monitor._MAX_EVENTS", 0):
+                self.assertEqual(os.getenv(rate[1]), "10")
+            self.assertIn("event limit", self.state.limits)
+            self.assertFalse(self.monitor.reads)
+            os.environ[fee[1]] = "0"
+            self.monitor.phase = "call"
+            self.assertEqual(os.getenv(fee[1]), "0")
+            name = rate[1].lower() if os.name == "nt" else rate[1]
+            self.assertEqual(os.getenv(name), "10")
+            self.assertEqual(set(self.monitor.reads), {rate})
+            self.assertEqual(self.monitor.reads[rate]["phase"], "call")
+            self.assertEqual(self.monitor.writes[fee]["phase"], "setup")
+            self.monitor.active = False
 
     def test_environment_read_loop_stops_only_after_all_changes_are_accounted_for(self):
         self.monitor.install()
@@ -898,6 +922,20 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(lines.count(line), 1)
         self.assertFalse(self.state.limits)
 
+    def test_worker_does_not_take_the_test_threads_first_read(self):
+        self.track_prices_with_coverage(extra_charge, surcharge)
+        key = ("global", __name__ + ".SURCHARGE")
+        with ThreadPoolExecutor(1) as pool:
+            self.assertEqual(pool.submit(extra_charge, True).result(timeout=10), 20)
+        self.assertNotIn(key, self.monitor.reads)
+        self.assertFalse(extra_charge(False))
+        self.assertEqual(surcharge(), 20)
+        self.assertEqual(self.monitor.reads[key]["site"]["line"], surcharge.__code__.co_firstlineno + 2)
+        self.monitor.active = False
+        self.monitor.begin()
+        self.assertEqual(extra_charge(True), 20)
+        self.assertEqual(self.monitor.reads[key]["site"]["line"], extra_charge.__code__.co_firstlineno + 3)
+
     def test_nested_branch_keeps_lines_already_disabled_by_coverage(self):
         lines = self.track_prices_with_coverage(selected_charge, warm_up=lambda: selected_charge(False, False))
         first = selected_charge.__code__.co_firstlineno
@@ -1094,6 +1132,76 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(first, [line + 1, line + 3, line + 2])
         self.assertEqual(second, first)
         self.assertFalse(self.monitor.capture_limits())
+
+    def test_late_collector_preserves_the_taken_branch_and_both_line_streams(self):
+        def quote(enabled, local):
+            return (SURCHARGE * RATE if (enabled if local else RATE) else 0) + 1
+
+        api = sys.monitoring
+        slot = next((i for i in (1, 2, 5) if api.get_tool(i) is None), None)
+        if slot is None:
+            self.skipTest("requires a second coverage slot")
+        control = types.FunctionType(quote.__code__.replace(), globals())
+        with patch.object(sys.modules[__name__], "choose_rate", quote):
+            first = self.track_prices_with_coverage(quote, control)
+            second = []
+
+            def cover(code, line):
+                second.append(line)
+                return api.DISABLE
+
+            def exercise(reader):
+                first.clear()
+                second.clear()
+                for _ in range(8):
+                    self.assertEqual(reader(False, True), 1)
+                self.assertFalse(self.monitor.reads)
+                api.set_local_events(slot, reader.__code__, api.events.LINE)
+                self.addCleanup(api.set_local_events, slot, reader.__code__, 0)
+                self.assertEqual(reader(True, True), 201)
+                return first.copy(), second.copy()
+
+            api.use_tool_id(slot, "late coverage")
+            self.addCleanup(api.free_tool_id, slot)
+            api.register_callback(slot, api.events.LINE, cover)
+            self.addCleanup(api.register_callback, slot, api.events.LINE, None)
+            expected = exercise(control)
+            self.assertTrue(expected[1])
+            self.assertEqual(exercise(quote), expected)
+            for name in ("SURCHARGE", "RATE"):
+                event = self.monitor.reads["global", __name__ + "." + name]
+                self.assertEqual(event["site"]["line"], quote.__code__.co_firstlineno + 1)
+
+    def test_late_settrace_preserves_the_first_executed_read(self):
+        if sys.gettrace() is not None:
+            self.skipTest("requires an unused trace hook")
+        self.monitor.install()
+        if self.monitor.tool is None:
+            self.skipTest("monitoring is unavailable")
+        key = "global", __name__ + ".SURCHARGE"
+        first = extra_charge.__code__.co_firstlineno + 3
+        lines = []
+
+        def trace(frame, event, arg):
+            if frame.f_code is extra_charge.__code__:
+                if event == "line":
+                    lines.append(frame.f_lineno)
+                return trace
+
+        with patch.object(sys.modules[__name__], "SURCHARGE", 20):
+            self.state.advance(RecordedTest("writer", {}), {})
+            self.monitor.begin()
+            sys.settrace(trace)
+            try:
+                self.assertFalse(extra_charge(False))
+                self.assertNotIn(key, self.monitor.reads)
+                self.assertEqual(extra_charge(True), 20)
+                self.assertEqual(surcharge(), 20)
+                self.assertIs(sys.gettrace(), trace)
+            finally:
+                sys.settrace(None)
+            self.assertEqual(lines.count(first), 1)
+            self.assertEqual(self.monitor.reads[key]["site"]["line"], first)
 
     def test_late_instruction_conflict_is_scoped_to_the_current_report(self):
         api = sys.monitoring

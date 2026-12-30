@@ -243,21 +243,37 @@ Module filters do not turn off process state tracking.
   If another tool already watches instructions in a function, Why reports
   `instruction events busy` and skips instruction tracking for that function.
   State comparisons still run. Why retries on later tests when the function
-  needs tracking. When a test fails, Why checks for tools that started
-  watching a function after recording began. If it detects a new line
-  collector, the report warns that late coverage may hide source locations.
-  The first read Why sees can then be a later use of the setting. A tool
-  that already detached or reused a monitoring slot can go undetected.
-  Start coverage before running the tests or run the tools separately
-  when you need the exact read and write locations.
-  On CPython 3.12 through 3.14, a coverage tool can hide the first global
-  read on a line when it stops counting that line. Consider a multiline
-  `enabled and DISCOUNT` expression. If `enabled` is false, Why leaves
-  `DISCOUNT` unread. If the read runs but coverage hides it, Why can use
-  a later instruction, return or yield on the same path to confirm the
-  read and report its original line. If coverage restarts between tests,
-  Why checks for the first read again, even when the next test resumes
-  a generator that started in the previous test.
+  needs tracking.
+- **Coverage that starts during a test** can hide an instruction from Why.
+  For example, a helper might evaluate `enabled and DISCOUNT` twice, with
+  coverage starting between calls. If the first call skips the discount,
+  Why still watches for the second. It uses the branches taken and later
+  instructions, calls, returns or yields to confirm a hidden read at its
+  original line. An interruption before the load leaves it unconfirmed.
+  Each test gets a fresh first read, even if it resumes a generator from
+  the preceding test.
+
+  A `finally` block can write a setting and immediately re-raise. Why may
+  briefly watch calls and returns in nearby project helpers so it can
+  resume observing cleanup when a tracer starts. That costs more in loops
+  that call a helper repeatedly. Why only records accesses on the test
+  thread. It leaves other tools' callbacks in place.
+
+  If a new line collector is still visible when a test fails, the report
+  warns that late coverage may hide source locations. This warning can
+  appear even when Why recovered a read. A collector that detached or
+  reused a slot may go undetected. A listener change deep in an external
+  call, followed immediately by an exception, can still leave a missing
+  location. Try starting coverage before pytest or run the tools separately
+  if a location is missing.
+
+  If you compare raw coverage data, keep the set of listeners fixed.
+  In tests on CPython 3.14 and 3.15, starting a second line listener
+  changed some of the line-to-line transitions stored by coverage.py's
+  `sysmon` backend. With Why active, the transitions matched coverage.py
+  running alone. The covered lines and branch report agreed in all three
+  runs.
+
   On CPython 3.12 and 3.13, Why may need to check the branch on every
   call while it waits for that first read. If another helper reads
   `DISCOUNT` first, Why can stop checking that branch even when other
@@ -270,7 +286,9 @@ Module filters do not turn off process state tracking.
   Why indexes global names at test boundaries. A local import, a chain
   such as `app.settings.rate`, a dynamic lookup, an in-place update or a
   name first bound to a module during the test can leave only a boundary
-  change. Coverage can also obscure a split attribute expression.
+  change. When coverage hides an attribute read and the module name
+  changes during the call, Why can omit the site if it cannot establish
+  which module supplied the value.
 - **Repeated reads** keep the first observed location for each changed
   setting in a test. For example, a pricing helper might read its regular
   rate thousands of times before it reads a changed discount. Why can skip

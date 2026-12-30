@@ -317,6 +317,50 @@ class WhyTests(unittest.TestCase):
             self.assertIsNone(change["read"])
 
     @unittest.skipUnless(hasattr(sys, "monitoring"), "local events need CPython 3.12+")
+    def test_coverage_that_stops_before_failure_preserves_the_first_read(self):
+        self.write("""\
+            DISCOUNT = 0
+            def discount(enabled):
+                return (
+                    enabled
+                    and DISCOUNT
+                )
+            def fallback():
+                return DISCOUNT
+        """, "pricing.py")
+        self.write("""\
+            from sys import monitoring
+            import pricing
+
+            def test_seed():
+                pricing.DISCOUNT = 10
+
+            def test_price():
+                code = pricing.discount.__code__
+                for _ in range(20):
+                    assert not pricing.discount(False)
+                monitoring.use_tool_id(2, "line coverage")
+                event = monitoring.events.LINE
+                try:
+                    monitoring.register_callback(2, event, lambda *_: monitoring.DISABLE)
+                    monitoring.set_local_events(2, code, event)
+                    value = pricing.discount(True)
+                finally:
+                    monitoring.set_local_events(2, code, 0)
+                    monitoring.register_callback(2, event, None)
+                    monitoring.free_tool_id(2)
+                assert value == pricing.fallback()
+                assert value == 0
+        """)
+        self.run_tests()
+        report, = self.reports()
+        self.assertEqual(report["verdict"], "observed")
+        change, = report["candidates"][0]["changes"]
+        self.assertEqual(change["read"]["site"], {"file": "pricing.py", "line": 5})
+        self.assertEqual(change["write"]["site"]["line"], 5)
+        self.assertFalse(report["limits"])
+
+    @unittest.skipUnless(hasattr(sys, "monitoring"), "local events need CPython 3.12+")
     def test_late_coverage_warning_ends_when_the_collector_detaches(self):
         self.write("""\
             from sys import monitoring
@@ -349,6 +393,10 @@ class WhyTests(unittest.TestCase):
         warning = "late line coverage may hide source locations"
         self.assertIn(warning, covered["limits"])
         self.assertNotIn(warning, following["limits"])
+        for report in (covered, following):
+            self.assertEqual(report["verdict"], "observed")
+            change, = report["candidates"][0]["changes"]
+            self.assertEqual(change["read"]["site"]["line"], 5)
 
     def test_import_alias_links_fixture_and_client_across_files(self):
         self.write("RATE = 5\nCOUPON = 0\n", "delivery_config.py")

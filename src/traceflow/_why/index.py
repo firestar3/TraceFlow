@@ -38,16 +38,24 @@ class AccessIndex:
             for func, takes_class in _functions(space, fixture_type):
                 yield func, takes_class or (kind == "class" and func.__code__.co_name == "__new__")
 
-    def add(self, func, takes_class, modules):
+    def add(self, func, takes_class, modules, spaces):
         """Index possible readers and return whether this function can write."""
-        module = func.__globals__.get("__name__")
+        original = func.__globals__
+        identity = id(original)
+        space = spaces.get(identity)
+        if space is None:
+            space = original
+            if any(type(k) is not str for k in dict.keys(space)):
+                space = {k: v for k, v in dict.items(space) if type(k) is str}
+            spaces[identity] = space
+        module = dict.get(space, "__name__")
         if type(module) is not str or module not in modules:
             return False
         code = func.__code__
         key = id(code)
         if takes_class and code.co_argcount:
             self.receivers[key] = code.co_varnames[0]
-        globals_read, attributes_read, module_access, writes = access_flags(func, takes_class, modules)
+        globals_read, attributes_read, module_access, writes = access_flags(func, takes_class, modules, space)
         if globals_read:
             self.pending["global", module].add(key)
         if attributes_read:
