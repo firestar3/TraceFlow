@@ -4,12 +4,12 @@ import os
 import sys
 import threading
 import tracemalloc
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from types import FunctionType, MethodType, ModuleType
 
 from .cleanup import SUSPENDABLE, CleanupCalls
 from .index import AccessIndex
-from .instructions import operations, straight_reader
+from .instructions import operations, straight_events
 
 _START_END = 4 if sys.version_info >= (3, 15) else 2
 _MEMORY = ("process", "tracemalloc")
@@ -18,6 +18,7 @@ _MAX_EVENTS = 256
 _MAX_CODES = 4096
 _REPEATS_BEFORE_DISABLE = 2
 _ENV_REPEATS_BEFORE_DISABLE = 8
+_Linear = namedtuple("_Linear", "mask exits")
 
 
 def _has_binding(space, name):
@@ -36,6 +37,7 @@ class Monitor:
         self.api = getattr(sys, "monitoring", None)
         self.tool = None
         self.active = False
+        self.hidden_receiver = False
         self.phase = "setup"
         self.fixture = None
         self.codes = {}
@@ -200,10 +202,10 @@ class Monitor:
                 self.stores.add(key)
 
         # A classmethod and a staticmethod can share code but load different receivers.
-        for key, exits in linear.items():
+        for key, spec in linear.items():
             if (key not in self.stores and self.codes.get(key) is previous[key]
                     and self.index.receivers.get(key) is receivers.get(key)):
-                self.linear[key] = exits
+                self.linear[key] = spec
         for key, actions in operations.items():
             if self.codes.get(key) is previous[key] and self.index.receivers.get(key) is receivers.get(key):
                 self.operations[key] = actions
@@ -222,6 +224,8 @@ class Monitor:
     def capture_limits(self):
         """Check for late listeners only when a failure needs a report."""
         limits = set(self.state.limits)
+        if self.hidden_receiver:
+            limits.add("attribute receiver not confirmed")
         peers = self._other_tools() if self.tool is not None else ()
         if not peers:
             return limits
@@ -280,18 +284,22 @@ class Monitor:
         plan = self.line_plans.get(key)
         if plan is None:
             code = self.codes[key]
-            if key in self.linear and self._direct_returns(self.linear[key], lines, other):
-                return self.linear_events
-            if not lines and key not in self.stores and straight_reader(code):
-                self.linear[key] = None
-                return self.linear_events
+            if key in self.linear:
+                mask, exits = self.linear[key]
+                if self._direct_returns(exits, lines, other):
+                    return mask
+            if not lines and key not in self.stores:
+                mask = straight_events(code, events)
+                if mask:
+                    self.linear[key] = _Linear(mask, None)
+                    return mask
             if not entering and self._can_defer(key):
                 self.linear.pop(key, None)
                 return events.PY_START
             self.operations[key], plan = self._operations(code, key, (events, self.branch_events))
             if (plan.exits and key not in self.stores
                     and self._direct_returns(plan.exits, lines, other)):
-                self.linear[key] = plan.exits
+                self.linear[key] = _Linear(self.linear_events, plan.exits)
                 return self.linear_events
             plan.guard_returns(events, entering)
             self.line_plans[key] = plan
@@ -349,6 +357,7 @@ class Monitor:
         self.fixture = None
         self.reads = {}
         self.writes = {}
+        self.hidden_receiver = False
         if self.tool is None:
             return
         self.running_codes = None
@@ -400,8 +409,9 @@ class Monitor:
             for key in to_enable:
                 if (not peers and key not in self.targets and key in self.linear
                         and key not in self.line_tools and len(self.targets) < _MAX_CODES):
-                    self.api.set_local_events(self.tool, self.codes[key], self.linear_events)
-                    self.targets[key] = self.linear_events
+                    mask = self.linear[key].mask
+                    self.api.set_local_events(self.tool, self.codes[key], mask)
+                    self.targets[key] = mask
                 elif not self._instructions(key, peers):
                     if key in self.watching:
                         self._unwatch(key)
@@ -515,6 +525,10 @@ class Monitor:
                         self._target(code, 0)
                 return
             key = id(code)
+            if key in self.linear:
+                if self.unread:
+                    self._restore_loads(key, entering=True)
+                return
             if (not self.targets[key] & self.api.events.INSTRUCTION
                     and not self._instructions(key, self._other_tools(), entering=True)):
                 return
@@ -533,11 +547,14 @@ class Monitor:
         except Exception:  # noqa: BLE001
             self.state.limits.add("monitoring event skipped")
 
-    def _restore_loads(self, key):
-        """Recover our next instruction after another collector masked a receiver."""
+    def _restore_loads(self, key, entering=False):
+        """A new line listener can disable our instructions before the first attribute load."""
+        peers = self._other_tools()
+        if entering and not peers:
+            return
         events = self.api.events
-        other, _ = self._peer_masks(key, self._other_tools())
-        if not other & events.INSTRUCTION:
+        other, _ = self._peer_masks(key, peers)
+        if not other & events.INSTRUCTION and (not entering or other & events.LINE):
             self._retry(key, events.INSTRUCTION)
 
     def _return(self, code, offset, value):
@@ -551,7 +568,7 @@ class Monitor:
                     and not self.cleanup.returned(key, sys._getframe(1).f_back)):
                 return
             if key in self.linear:
-                exits = self.linear[key]
+                exits = self.linear[key].exits
                 if exits:
                     event = exits.get(offset)
                     if event:
@@ -593,35 +610,17 @@ class Monitor:
         if events is None:
             events = self._operations(code, key)
             self.operations[key] = events
-        delivered = self.last_offsets.pop(key, None) == id(frame)
-        for read, name, receiver, filename, line in events.values():
+        observed = self.last_offsets.pop(key, None) == id(frame)
+        for event in events.values():
+            name, receiver = event[1], event[2]
             if name not in self.unread:
                 continue
-            if receiver:
-                if delivered:
-                    continue
-                if not self._same_owner(frame, receiver, id(_owner(frame, receiver))):
-                    continue
-            self._access(frame, read, name, receiver, filename, line)
-        if not delivered:
+            if receiver is None:
+                self._access(frame, *event)
+            elif not observed:
+                self.hidden_receiver = True
+        if not observed:
             self._restore_loads(key)
-
-    def _same_owner(self, frame, receiver, identity):
-        if receiver[0] != "global":
-            return True
-        module = dict.get(frame.f_globals, "__name__")
-        if type(module) is not str:
-            return False
-        resource = "global", module + "." + receiver[1]
-        return resource not in self.writes and self.state.matches_owner(module, resource, identity)
-
-    def _verify_owners(self, plan, frame):
-        before = len(plan.owners)
-        for receiver, identity in tuple(plan.owners.items()):
-            if not self._same_owner(frame, receiver, identity):
-                del plan.owners[receiver]
-        if len(plan.owners) != before:
-            self._restore_loads(id(frame.f_code))
 
     def _switch(self, plan, frame):
         """Save only cursor information for active calls of this same function."""
@@ -667,10 +666,9 @@ class Monitor:
             if plan.entry or not plan.first or offset > plan.first.limit:
                 return
             self._begin_segment(plan, frame, 0, plan.first)
-            if plan.owners and plan.operator is not None and plan.operator < offset:
+            if plan.owners and next(iter(plan.loads)) < offset:
                 plan.owners.clear()
-            elif plan.owners and next(iter(plan.loads)) < offset:
-                self._verify_owners(plan, frame)
+                self._restore_loads(id(frame.f_code))
             self.covered_calls.add(id(frame.f_code))
         if plan.handlers:
             for target in reversed(plan.handlers):
@@ -693,6 +691,8 @@ class Monitor:
                 plan.owners.pop(("global", name), None)
             if receiver is None or plan.owners.get(receiver) == id(_owner(frame, receiver)):
                 self._access(frame, bool(read), name, receiver, filename, line)
+            elif receiver not in plan.owners:
+                self.hidden_receiver = True
 
     def _segment_call(self, code, offset, func, first):
         if not self.active:
@@ -847,7 +847,7 @@ class Monitor:
                 return self.api.DISABLE
             read, name, receiver, filename, line = event
             if name not in self.unread:
-                if name in self.planned_readers and self.linear.get(key):
+                if name in self.planned_readers and key in self.linear and self.linear[key].exits:
                     self.rearm.add(key)
                     return self.api.DISABLE
                 return self._skip_read(key, name)

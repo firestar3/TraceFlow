@@ -130,29 +130,62 @@ class CoverageStartTests(unittest.TestCase):
             self.assertIn(key, self.monitor.reads)
 
     def test_hidden_attribute_cannot_credit_a_module_rebound_by_getattr(self):
+        self.check_rebound_attribute(self.west, 99)
+
+    def test_lookup_can_restore_the_original_module_and_return_the_same_value(self):
+        self.check_rebound_attribute(self.east, 1)
+
+    def check_rebound_attribute(self, target, result):
         def quote():
             return cfg.RATE
 
         def replace(name):
             if name != "RATE":
                 raise AttributeError(name)
-            self.shop.cfg = self.west
-            return 99
+            self.shop.cfg = target
+            return result
 
         other = ModuleType("other")
         other.__getattr__ = replace
         readers = self.bind(quote), self.bind(lambda: cfg.RATE)
-        self.start(self.west)
-        key = ("global", "rates.west.RATE")
+        self.start(target)
+        key = ("global", target.__name__ + ".RATE")
         for reader in readers:
             self.monitor.active = False
             self.monitor.begin()
             self.shop.cfg = other
             with self.listener(reader), self.listener(reader):
-                self.assertEqual(reader(), 99)
+                self.assertEqual(reader(), result)
                 self.assertNotIn(key, self.monitor.reads)
                 self.assertEqual(reader(), 1)
                 self.assertIn(key, self.monitor.reads)
+
+    def test_two_late_listeners_follow_the_module_selected_before_the_call(self):
+        def quote():
+            return cfg.RATE
+
+        reader = self.bind(quote)
+        self.start(self.west)
+        self.shop.cfg = self.west
+        with self.listener(reader), self.listener(reader):
+            self.assertEqual(reader(), 1)
+        read = self.monitor.reads["global", "rates.west.RATE"]
+        self.assertEqual(read["site"]["line"], quote.__code__.co_firstlineno + 1)
+
+    def test_hidden_inline_receiver_is_reported_only_for_the_affected_test(self):
+        reader = self.bind(lambda: cfg.RATE)
+        key = ("global", "rates.east.RATE")
+        self.start(self.east)
+        with self.listener(reader), self.listener(reader):
+            self.assertEqual(reader(), 1)
+        expected = set() if key in self.monitor.reads else {"attribute receiver not confirmed"}
+        self.assertEqual(self.monitor.capture_limits(), expected)
+
+        self.monitor.active = False
+        self.monitor.begin()
+        self.assertFalse(self.monitor.capture_limits())
+        self.assertEqual(reader(), 1)
+        self.assertIn(key, self.monitor.reads)
 
     def test_distinct_global_returns_preserve_existing_coverage(self):
         def quote(select):

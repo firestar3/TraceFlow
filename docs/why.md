@@ -286,9 +286,11 @@ Module filters do not turn off process state tracking.
   Why indexes global names at test boundaries. A local import, a chain
   such as `app.settings.rate`, a dynamic lookup, an in-place update or a
   name first bound to a module during the test can leave only a boundary
-  change. When coverage hides an attribute read and the module name
-  changes during the call, Why can omit the site if it cannot establish
-  which module supplied the value.
+  change. Two line listeners can hide the lookup in a one-line helper
+  such as `def price(): return cfg.RATE`. A lookup can change `cfg`
+  before it returns, even when the caller gets the expected value. If
+  Why cannot tell which object supplied the value, it omits that site,
+  reports `attribute receiver not confirmed` and watches the next call.
 - **Repeated reads** keep the first observed location for each changed
   setting in a test. For example, a pricing helper might read its regular
   rate thousands of times before it reads a changed discount. Why can skip

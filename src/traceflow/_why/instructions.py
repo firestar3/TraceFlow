@@ -77,18 +77,24 @@ _LINEAR = bytes(dis.opmap[name] for name in (
 ) if name in dis.opmap)
 
 
-def straight_reader(code):
-    """The return confirms all direct loads in a single uninterrupted expression."""
+def straight_events(code, events):
+    """A return confirms uninterrupted global loads. Attribute reads need the receiver at the load."""
     ops = code.co_code[::2]
     if ops.translate(None, _LINEAR):
-        return False
+        return 0
+    mask = events.INSTRUCTION | events.PY_RETURN
     if dis.opmap["LOAD_ATTR"] not in ops:
-        return True
+        return mask
     if dis.opmap["BINARY_OP"] in ops:
-        return False
+        return 0
     lines = code.co_lines()
     next(lines, None)
-    return len({line for _, _, line in lines if line is not None}) <= 1
+    body = {line for _, _, line in lines if line is not None}
+    if len(body) > 1:
+        return 0
+    if sys.version_info < (3, 13) or (body and code.co_firstlineno not in body):
+        mask |= events.PY_START
+    return mask
 
 
 _ARITHMETIC = bytes(dis.opmap[name] for name in (
@@ -121,7 +127,7 @@ class LinePlan:
 
     __slots__ = (
         "abrupt", "actions", "aliases", "calls", "cursor", "direct", "ends", "entry", "exits", "first",
-        "frame", "guarded", "handlers", "implicit", "limit", "loads", "lower", "mask", "offsets", "operator",
+        "frame", "guarded", "handlers", "implicit", "limit", "loads", "lower", "mask", "offsets",
         "owners", "paired", "parents", "peers", "return_sites", "shared", "silent", "single", "split",
         "start", "stops", "trailing", "windows", "witness",
     )
@@ -139,7 +145,6 @@ class LinePlan:
         self.abrupt = False
         self.shared = False
         self.trailing = 0
-        self.operator = None
         self.implicit = False
         self._layout(code, instructions, events, branches)
         self.owners = {} if self.loads else None
@@ -209,8 +214,6 @@ class LinePlan:
                         split.append(op.offset)
             if pending and op.opname in _OPERATORS:
                 self.implicit |= dirty
-                if self.operator is None:
-                    self.operator = op.offset
             previous = op
         if exits and len(exits) == len(self.offsets) and not self.handlers:
             self.exits = exits

@@ -413,12 +413,6 @@ class State:
         self.revision += 1
         return True
 
-    def matches_owner(self, module, resource, identity):
-        """Verify a receiver when an instruction was hidden during the call."""
-        bindings = self.bindings.get(module)
-        stamp = bindings and bindings.stamps.get(resource)
-        return bool(stamp and stamp[0] == "object" and stamp[2] == identity)
-
     def spaces(self):
         for name, classes in self.module_classes.items():
             ref = self.namespaces[name]
