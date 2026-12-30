@@ -28,7 +28,8 @@
   instruction listeners and late coverage that may hide locations.
 - Why reuses snapshots and reader analysis for unchanged helpers. It
   rechecks mutable settings in large modules and refreshes class ownership
-  when `__module__` changes in place.
+  when `__module__` changes in place. Replacing a class at a recycled
+  memory address no longer makes its settings appear deleted.
 
 ### Profile and compare runs
 

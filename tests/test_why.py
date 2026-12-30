@@ -609,8 +609,10 @@ class WhyTests(unittest.TestCase):
                     sys.setprofile(None)
                     tracemalloc.stop()
         """)
-        self.run_tests()
-        report, = self.reports()
+        output = self.run_tests()
+        reports = self.reports()
+        self.assertEqual(len(reports), 1, output)
+        report = reports[0]
         self.assertEqual(report["failure"]["site"]["line"], 12)
         change = report["candidates"][0]["changes"][0]
         self.assertEqual(change["name"], "tracemalloc")

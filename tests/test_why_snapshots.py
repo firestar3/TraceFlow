@@ -141,6 +141,94 @@ class SnapshotTests(unittest.TestCase):
         gc.collect()
         self.assertIsNone(retired())
 
+    def test_recycled_class_address_does_not_remove_live_settings(self):
+        self.check_recycled_class()
+
+    def test_cached_helpers_do_not_hide_a_recycled_class_address(self):
+        def price():
+            return 0
+
+        for n in range(80):
+            setattr(self.module, f"price_{n}", price)
+        self.check_recycled_class()
+
+    def check_recycled_class(self):
+        def policy(rate):
+            return type("Policy", (), {"__module__": self.name, "rate": rate})
+
+        self.module.Policy = policy(1)
+        self.module.active = False
+        address = id(self.module.Policy)
+        state = self.track()
+        self.module.active = True
+        self.assertTrue(state.advance(self.test, {}))
+        prefix = self.name + ".Policy"
+        name = "global", prefix
+        setting = "class", prefix + ".rate"
+        site = {"phase": "call", "site": {"file": "pricing.py", "line": 9}}
+
+        def identity(obj):
+            return address if obj is self.module.Policy else id(obj)
+
+        with patch("traceflow._why.state.id", identity, create=True):
+            for n, rate in enumerate((7, 7, 1), 2):
+                previous = weakref.ref(self.module.Policy)
+                self.module.Policy = None
+                gc.collect()
+                self.assertIsNone(previous())
+                self.module.Policy = policy(rate)
+                test = RecordedTest("swap", {"order": n})
+                revision = state.revision
+                self.assertTrue(state.advance(test, {setting: site}))
+                self.assertGreater(state.revision, revision)
+                self.assertIs(state.namespaces[prefix](), self.module.Policy)
+                self.assertIs(state.changes[name].test, test)
+                if rate == 1:
+                    self.assertNotIn(setting, state.changes)
+                else:
+                    self.assertEqual(state.changes[setting].action, "changed")
+                    self.assertIs(state.changes[setting].test, test)
+                    self.assertFalse(state.changes[setting].write)
+                self.assertFalse(state.advance(test, {}))
+            self.module.Policy.rate = 8
+            self.assertTrue(state.advance(self.test, {setting: site}))
+            self.assertEqual(state.changes[setting].write, site)
+
+    def test_restoring_a_live_class_does_not_compare_or_hash_it(self):
+        class Meta(type):
+            def __eq__(cls, other):
+                raise AssertionError("compared an application class")
+
+            def __hash__(cls):
+                raise AssertionError("hashed an application class")
+
+        original = self.module.Policy = Meta("Policy", (), {"__module__": self.name})
+        state = self.track()
+        self.module.Policy = Meta("Policy", (), {"__module__": self.name})
+        self.assertTrue(state.advance(self.test, {}))
+        self.module.Policy = original
+        self.assertFalse(state.advance(self.test, {}))
+        self.assertFalse(state.changes)
+
+    def test_recycled_module_alias_refreshes_the_index(self):
+        self.module.cfg = types.ModuleType("prices")
+        previous = weakref.ref(self.module.cfg)
+        address = id(self.module.cfg)
+        state = self.track()
+        revision = state.revision
+        self.module.cfg = types.ModuleType("prices")
+        gc.collect()
+        self.assertIsNone(previous())
+
+        def identity(obj):
+            return address if obj is self.module.cfg else id(obj)
+
+        with patch("traceflow._why.state.id", identity, create=True):
+            self.assertTrue(state.advance(self.test, {}))
+            self.assertGreater(state.revision, revision)
+            self.assertFalse(state.advance(self.test, {}))
+        self.assertEqual(list(state.changes), [("global", self.name + ".cfg")])
+
     def test_non_string_replacement_key_is_not_compared_or_kept_alive(self):
         class Key:
             __hash__ = object.__hash__

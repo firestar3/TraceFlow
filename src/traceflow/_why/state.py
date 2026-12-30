@@ -32,7 +32,22 @@ _IGNORED = frozenset((
 ))
 
 
-def _stamp(value):
+class _Namespace:
+    """Addresses can be reused. Comparing weakrefs directly can invoke a metaclass."""
+
+    __slots__ = ("ref",)
+
+    def __init__(self, value):
+        self.ref = weakref.ref(value)
+
+    def __eq__(self, other):
+        if self is other:
+            return True
+        value = self.ref()
+        return value is not None and type(other) is _Namespace and value is other.ref()
+
+
+def _stamp(value, previous=None):
     # Use identities inside containers. Comparing or repr-ing user objects can run code.
     cls = type(value)
     if cls is dict:
@@ -48,6 +63,11 @@ def _stamp(value):
         return ("number", hash(abs(value)), value < 0, value.bit_length())
     if cls is str or cls is bytes or cls is bool or value is None:
         return ("scalar", id(cls), hash(value))
+    if cls is types.ModuleType or issubclass(cls, type):
+        if (previous and previous[0] == "namespace" and previous[1] == id(cls)
+                and previous[2].ref() is value):
+            return previous
+        return ("namespace", id(cls), _Namespace(value))
     return ("object", id(cls), id(value))
 
 
@@ -188,6 +208,8 @@ class Bindings:
                 if cls is None:
                     unchanged = False
                     break
+                if get_module is None:
+                    continue
                 owner = get_module(cls)
                 if (type(owner) is str and owner == prefix) != owned:
                     unchanged = False
@@ -243,12 +265,13 @@ class Bindings:
                 if not _mutable(type(value)):
                     return None
                 continue
-            if kind == "global" and issubclass(type(value), type) and _defined_here(value, prefix):
-                classes.append((key, id(value)))
             resource = kind, prefix + "." + key
             old = self.stamps[resource]
-            stamp = _stamp(value)
+            stamp = _stamp(value, old)
             if stamp == old:
+                if (kind == "global" and stamp[0] == "namespace" and type(value) is not types.ModuleType
+                        and _defined_here(value, prefix)):
+                    classes.append((key, stamp))
                 continue
             if old[0] not in ("number", "scalar") or stamp[0] not in ("number", "scalar"):
                 return None
@@ -293,18 +316,22 @@ class Bindings:
                 if prior is None:
                     stamps[resource] = None
                 continue
-            stamp = _stamp(value)
+            stamp = _stamp(value, old)
             if stamp != old:
                 stamps[resource] = stamp
             if cls is classmethod or cls is staticmethod:
                 indexed.append(identity)
-            elif kind == "global" and cls is types.ModuleType:
-                indexed.append((key, identity))
-            elif kind == "global" and issubclass(cls, type):
-                owned = _defined_here(value, prefix)
-                owners[identity] = weakref.ref(value), owned, _module_lookup(value)
-                if owned:
-                    classes.append((key, identity))
+            elif stamp[0] == "namespace":
+                ref = stamp[2].ref
+                if kind == "global" and cls is not types.ModuleType:
+                    owned = _defined_here(value, prefix)
+                    owners[identity] = ref, owned, _module_lookup(value)
+                    if owned:
+                        classes.append((key, stamp))
+                else:
+                    owners[identity] = ref, None, None
+                    if kind == "global":
+                        indexed.append((key, stamp))
         self.owners = tuple(owners.values())
         self.classes = tuple(classes)
         self.index_signature = tuple(indexed)

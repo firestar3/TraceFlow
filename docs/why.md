@@ -227,9 +227,9 @@ Module filters do not turn off process state tracking.
   environment changes, working directory, `sys.path`, `sys.platform`,
   `tracemalloc` activity, module globals, class attributes, replaced mocks,
   shallow built-in list, dict and set changes, and `lru_cache` size. Newly
-  discovered modules start with their first snapshot. Why follows replacements
-  of a tracked module or class. A setting restored to its initial state drops
-  out of the history.
+  discovered modules start with their first snapshot. Why follows replacement
+  modules and classes even when Python reuses the original object's address.
+  A setting restored to its initial state drops out of the history.
 - **CPython 3.12 and newer** can use local
   [monitoring events](https://docs.python.org/3/library/sys.monitoring.html)
   for environment access, direct global and class attribute reads and writes,
@@ -321,7 +321,8 @@ Module filters do not turn off process state tracking.
 - **Blind spots** include native code, changes before a module's first
   snapshot, dynamically generated functions outside the tracked namespaces,
   deep object graphs, mutations that leave the same cache size,
-  identity reuse, other threads, files, databases and external services.
+  reused identities for other objects, other threads, files, databases and
+  external services.
   Worker histories are separate. A class- or session-scoped fixture may
   intentionally keep a setting active. A changed setting can be unrelated.
 
