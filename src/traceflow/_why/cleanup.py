@@ -81,23 +81,26 @@ class CleanupCalls:
         api = self.monitor.api
         if sys.gettrace() is not None or sys.getprofile() is not None:
             return False
-        for tool in self.monitor._other_tools():
-            if api.get_events(tool) or api.get_local_events(tool, code):
+        for tool in self.monitor.peer_slots:
+            if api.get_tool(tool) is not None and (api.get_events(tool) or api.get_local_events(tool, code)):
                 return False
         return True
 
-    def watch(self, frame, func, first, pending=None):
-        """A new tracer can mask a finally block that ends in a re-raise."""
+    def code_to_watch(self, caller, func, first):
         if type(func) is MethodType:
             func = func.__func__
         if type(func) is not FunctionType:
-            return
+            return None
         code = func.__code__
-        key = id(code)
-        if key in self.pending or code is frame.f_code or code.co_flags & SUSPENDABLE:
-            return
         if (type(first) is int or type(first) is float) and self._numeric_only(code):
-            return
+            return None
+        if id(code) in self.pending or code is caller or code.co_flags & SUSPENDABLE:
+            return None
+        return code
+
+    def watch(self, frame, code, pending=None):
+        """A new tracer can mask a finally block that ends in a re-raise."""
+        key = id(code)
         caller = id(frame.f_code)
         if pending:
             origin, root, depth = pending.origin, pending.root, pending.depth - 1

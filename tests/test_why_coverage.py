@@ -788,6 +788,43 @@ class CoverageStartTests(unittest.TestCase):
                     self.assertEqual(self.monitor.writes["global", "rates.shop.RATE"]["site"]["line"],
                                      update.__code__.co_firstlineno + 5)
 
+    def test_same_helper_can_start_coverage_after_its_code_changes(self):
+        def increment(value):
+            return value + 1
+
+        def replacement(value):
+            cfg.start_coverage()
+            return value
+
+        def inputs():
+            yield 1
+            helper.__code__ = replacement.__code__
+            yield 0
+
+        def update(apply, values):
+            global RATE
+            total = 0
+            try:
+                for value in values:
+                    total += 10 // apply(value)
+                return total
+            finally:
+                RATE = 9
+
+        update, helper = self.bind(update), self.bind(increment)
+        with self.listener(update), ExitStack() as stack:
+            def start_coverage():
+                stack.enter_context(self.listener(update))
+
+            self.east.start_coverage = start_coverage
+            self.start(self.shop)
+            with self.assertRaises(ZeroDivisionError):
+                update(helper, inputs())
+            self.assertEqual(self.shop.RATE, 9)
+            site = self.monitor.writes["global", "rates.shop.RATE"]["site"]
+            self.assertEqual(site["line"], update.__code__.co_firstlineno + 8)
+            self.assertFalse(self.monitor.pending_calls)
+
     def test_warmed_skip_in_a_helper_still_confirms_the_callers_cleanup(self):
         def quote(start, enabled):
             start()

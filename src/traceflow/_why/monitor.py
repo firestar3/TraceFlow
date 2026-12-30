@@ -704,33 +704,37 @@ class Monitor:
             plan = self.line_plans.get(key)
             if not plan and type(func) is not FunctionType and type(func) is not MethodType:
                 return
-            return self._at_call(sys._getframe(1), key, plan, offset, func, first)
-        except Exception:  # noqa: BLE001
-            self.state.limits.add("monitoring event skipped")
-
-    def _at_call(self, frame, key, plan, offset, func, first):
-        guard = plan and plan.abrupt and not plan.shared
-        if key in self.pending_calls and not guard:
-            call = self.pending_calls[key]
-            if call.depth:
-                self.cleanup.watch(frame, func, first, call)
-            elif key not in self.targets and (type(func) is FunctionType or type(func) is MethodType):
-                self.cleanup.resume_after_call(key, call)
-            if not self.targets.get(key, 0) & self.api.events.CALL:
+            guard = plan and plan.abrupt and not plan.shared
+            call = self.pending_calls.get(key)
+            if call and not guard:
+                if call.depth:
+                    helper = self.cleanup.code_to_watch(code, func, first)
+                    if helper is not None:
+                        self.cleanup.watch(sys._getframe(1), helper, call)
+                elif key not in self.targets and (type(func) is FunctionType or type(func) is MethodType):
+                    self.cleanup.resume_after_call(key, call)
+                if not self.targets.get(key, 0) & self.api.events.CALL:
+                    return
+            if plan is None:
                 return
-        if plan:
-            if not guard and offset not in plan.calls and key not in self.memory and key not in self.pending_calls:
+            if not guard and not call and offset not in plan.calls and key not in self.memory:
                 return self.api.DISABLE
-            missed = (plan.handlers and plan.frame == id(frame) and
-                      plan.cursor < len(plan.offsets) and plan.offsets[plan.cursor] < offset <= plan.limit)
+            missed = False
             if plan.frame is not None or plan.parents or (not plan.entry and plan.first):
+                frame = sys._getframe(1)
+                missed = (plan.handlers and plan.frame == id(frame) and
+                          plan.cursor < len(plan.offsets) and plan.offsets[plan.cursor] < offset <= plan.limit)
                 self._through(plan, frame, offset)
             if guard:
-                self.cleanup.watch(frame, func, first)
+                helper = self.cleanup.code_to_watch(code, func, first)
+                if helper is not None:
+                    self.cleanup.watch(sys._getframe(1), helper)
             if missed:
                 other, _ = self._peer_masks(key, self._other_tools())
                 if not other & self.api.events.INSTRUCTION:
                     self._retry(key, self.api.events.INSTRUCTION)
+        except Exception:  # noqa: BLE001
+            self.state.limits.add("monitoring event skipped")
 
     def _c_raise(self, code, offset, func, first):
         if self.active and threading.get_ident() == self.thread:
