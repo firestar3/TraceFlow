@@ -4,7 +4,7 @@ import sys
 import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from types import CodeType, FunctionType, ModuleType
+from types import CodeType, FunctionType, MethodType, ModuleType
 from unittest.mock import patch
 
 from traceflow._why.model import Sources
@@ -12,7 +12,7 @@ from traceflow._why.model import Test as RecordedTest
 from traceflow._why.monitor import Monitor
 from traceflow._why.state import State
 
-BASE = RATE = cfg = None
+BASE = RATE = SAVED = cfg = None
 
 
 @unittest.skipUnless(hasattr(sys, "monitoring"), "requires local monitoring")
@@ -74,6 +74,39 @@ class CoverageStartTests(unittest.TestCase):
             api.register_callback(slot, event, None)
             api.free_tool_id(slot)
 
+    @contextmanager
+    def late_coverage(self, *functions):
+        with ExitStack() as listeners:
+            def start():
+                listeners.enter_context(self.listener(*functions))
+                listeners.enter_context(self.listener(*functions))
+
+            yield start
+
+    @contextmanager
+    def builtin_listener(self, helper, event, activate):
+        api = sys.monitoring
+        if api.get_tool(0) is not None:
+            self.skipTest("requires a listener that runs after Why")
+
+        def callback(code, offset, function, first):
+            activate()
+
+        api.use_tool_id(0, "collect during helper exit")
+        try:
+            api.register_callback(0, event, callback)
+            api.set_local_events(0, helper.__code__, api.events.CALL)
+            yield
+        finally:
+            api.set_local_events(0, helper.__code__, 0)
+            api.register_callback(0, event, None)
+            api.free_tool_id(0)
+
+    def check_assignment(self, function, offset, target="BASE"):
+        line = function.__code__.co_firstlineno + offset
+        self.assertEqual(self.monitor.reads["global", "rates.shop.RATE"]["site"]["line"], line)
+        self.assertEqual(self.monitor.writes["global", "rates.shop." + target]["site"]["line"], line)
+
     def check_price_branches(self, quote, prices):
         prices.BASE = 0
         reader = self.bind(quote)
@@ -100,6 +133,77 @@ class CoverageStartTests(unittest.TestCase):
                 self.monitor.begin()
                 self.assertEqual(reader(True), 1)
                 self.assertEqual(set(self.monitor.reads), {second})
+
+    def warm_guarded_return(self):
+        def quote(express):
+            if express:
+                return RATE
+            return 0
+
+        reader = self.bind(quote)
+        self.start(self.shop)
+        self.assertEqual(reader(False), 0)
+        self.assertFalse(self.monitor.reads)
+        self.assertEqual(reader(True), 1)
+        self.assertIn(("global", "rates.shop.RATE"), self.monitor.reads)
+        self.monitor.active = False
+        return reader
+
+    def test_single_read_keeps_a_guarded_return_armed_until_it_repeats(self):
+        reader = self.warm_guarded_return()
+        code = reader.__code__
+        api = sys.monitoring
+        mask = api.get_local_events(self.monitor.tool, code)
+        self.assertTrue(mask & api.events.PY_RETURN)
+        self.monitor.begin()
+        self.assertEqual(reader(False), 0)
+        self.assertFalse(self.monitor.reads)
+        for _ in range(8):
+            self.assertEqual(reader(True), 1)
+        self.assertIn(("global", "rates.shop.RATE"), self.monitor.reads)
+        self.assertEqual(api.get_local_events(self.monitor.tool, code), 0)
+        self.monitor.active = False
+        self.monitor.begin()
+        self.assertEqual(reader(True), 1)
+        self.assertIn(("global", "rates.shop.RATE"), self.monitor.reads)
+
+    def test_line_listener_between_tests_is_known_before_the_next_guarded_read(self):
+        reader = self.warm_guarded_return()
+        with self.listener(reader) as lines:
+            self.monitor.begin()
+            self.assertEqual(reader(False), 0)
+            self.assertFalse(self.monitor.reads)
+            self.assertEqual(reader(True), 1)
+            site = self.monitor.reads["global", "rates.shop.RATE"]["site"]
+            self.assertEqual(site["line"], reader.__code__.co_firstlineno + 2)
+            self.assertEqual(lines.count(site["line"]), 1)
+            self.assertFalse(self.monitor.capture_limits())
+
+    def test_instruction_listener_between_tests_takes_priority_over_a_warm_read(self):
+        reader = self.warm_guarded_return()
+        api = sys.monitoring
+        slot = next((i for i in (2, 1, 5) if api.get_tool(i) is None), None)
+        if slot is None:
+            self.skipTest("no free slot for another listener")
+        seen = []
+        event = api.events.INSTRUCTION
+        api.use_tool_id(slot, "debugger")
+        try:
+            api.register_callback(slot, event, lambda code, offset: seen.append(offset))
+            api.set_local_events(slot, reader.__code__, event)
+            self.monitor.begin()
+            self.assertEqual(reader(True), 1)
+            self.assertTrue(seen)
+            self.assertFalse(self.monitor.reads)
+            self.assertIn("instruction events busy", self.monitor.capture_limits())
+        finally:
+            api.set_local_events(slot, reader.__code__, 0)
+            api.register_callback(slot, event, None)
+            api.free_tool_id(slot)
+        self.monitor.active = False
+        self.monitor.begin()
+        self.assertEqual(reader(True), 1)
+        self.assertIn(("global", "rates.shop.RATE"), self.monitor.reads)
 
     def test_hot_global_return_rearms_before_a_second_collector(self):
         def quote(alternate):
@@ -534,6 +638,198 @@ class CoverageStartTests(unittest.TestCase):
         self.assertIs(self.shop.cfg, self.west)
         self.assertNotIn(("global", "rates.west.RATE"), self.monitor.reads)
 
+    def test_truth_test_cannot_replace_an_earlier_read_or_lose_a_later_write(self):
+        def update(start, condition):
+            global BASE
+            start()
+            BASE = RATE
+            if condition:
+                return BASE
+
+        def override():
+            global BASE
+            BASE = 77
+            return RATE
+
+        class Condition:
+            def __bool__(self):
+                return bool(override())
+
+        update, override = self.bind(update), self.bind(override)
+        self.shop.BASE = 0
+        self.start(self.shop)
+        with self.late_coverage(update) as start:
+            self.assertEqual(update(start, Condition()), 77)
+        read = self.monitor.reads["global", "rates.shop.RATE"]
+        write = self.monitor.writes["global", "rates.shop.BASE"]
+        self.assertEqual(read["site"]["line"], update.__code__.co_firstlineno + 3)
+        self.assertEqual(write["site"]["line"], override.__code__.co_firstlineno + 2)
+
+    def test_formatting_a_value_cannot_claim_an_earlier_global_read(self):
+        def quote(start, amount):
+            start()
+            rate = RATE
+            return f"{rate}:{amount}"
+
+        def price():
+            return RATE
+
+        class Amount:
+            def __format__(self, spec):
+                return str(price())
+
+        quote, price = self.bind(quote), self.bind(price)
+        with self.listener(quote), ExitStack() as listeners:
+            self.start(self.shop)
+            self.assertEqual(quote(lambda: listeners.enter_context(self.listener(quote)), Amount()), "1:1")
+        read = self.monitor.reads["global", "rates.shop.RATE"]
+        self.assertEqual(read["site"]["line"], quote.__code__.co_firstlineno + 2)
+
+    def test_listener_start_in_finally_keeps_the_loaded_alias_and_original_error(self):
+        def update(start, denominator):
+            global BASE
+            try:
+                return 1 // denominator
+            finally:
+                start()
+                BASE = cfg.RATE
+
+        update = self.bind(update)
+        self.shop.BASE = 0
+        self.start(self.east, self.west)
+        with self.late_coverage(update) as start:
+            def switch():
+                start()
+                self.shop.cfg = self.west
+
+            with self.assertRaises(ZeroDivisionError):
+                update(switch, 0)
+        self.assertEqual(self.shop.BASE, 2)
+        self.assertEqual(set(self.monitor.reads), {("global", "rates.west.RATE")})
+        self.assertEqual(self.monitor.writes["global", "rates.shop.BASE"]["site"]["line"],
+                         update.__code__.co_firstlineno + 6)
+
+    def check_coverage_on_builtin_outcome(self, event, item, error):
+        def update(helper, value):
+            global BASE
+            try:
+                return helper(value)
+            finally:
+                BASE = RATE
+
+        def size(value):
+            return 1 // len(value)
+
+        api = sys.monitoring
+        update, size = self.bind(update), self.bind(size)
+        self.shop.BASE = 0
+        self.start(self.shop)
+        with self.late_coverage(update) as start, self.builtin_listener(size, event, start):
+            with self.assertRaises(error):
+                update(size, item)
+            self.assertIn("late line coverage may hide source locations", self.monitor.capture_limits())
+        self.assertEqual(self.shop.BASE, 1)
+        self.check_assignment(update, 5)
+        self.assertFalse(self.monitor.pending_calls)
+        self.assertFalse(api.get_local_events(self.monitor.tool, size.__code__))
+        self.assertFalse(api.get_events(self.monitor.tool))
+
+    def test_coverage_on_last_builtin_return_before_an_exception(self):
+        self.check_coverage_on_builtin_outcome(sys.monitoring.events.C_RETURN, (), ZeroDivisionError)
+
+    def test_coverage_on_last_builtin_error_before_an_exception(self):
+        self.check_coverage_on_builtin_outcome(sys.monitoring.events.C_RAISE, 0, TypeError)
+
+    def test_finally_raising_a_replacement_error_keeps_its_write(self):
+        def update(start, divisor, replacement):
+            global BASE
+            try:
+                start()
+                return 1 // divisor
+            finally:
+                BASE = RATE
+                raise replacement
+
+        update = self.bind(update)
+        self.shop.BASE = 0
+        self.start(self.shop)
+        replacement = ValueError("cleanup")
+        with self.late_coverage(update) as start, self.assertRaises(ValueError) as raised:
+            update(start, 0, replacement)
+        self.assertIs(raised.exception, replacement)
+        self.assertIsInstance(replacement.__context__, ZeroDivisionError)
+        self.assertEqual(self.shop.BASE, 1)
+        self.check_assignment(update, 6)
+
+    def test_assignment_that_triggers_a_finalizer_preserves_the_final_write(self):
+        def update(start, make):
+            global BASE
+            BASE = make()
+            start()
+            BASE = RATE
+
+        def overwrite():
+            global BASE
+            BASE = 77
+            return RATE
+
+        class Reset:
+            def __del__(self):
+                overwrite()
+
+        update, overwrite = self.bind(update), self.bind(overwrite)
+        self.shop.BASE = 0
+        self.start(self.shop)
+        with self.late_coverage(update) as start:
+            update(start, Reset)
+        self.assertEqual(self.shop.BASE, 77)
+        read = self.monitor.reads["global", "rates.shop.RATE"]
+        write = self.monitor.writes["global", "rates.shop.BASE"]
+        self.assertEqual(read["site"]["line"], update.__code__.co_firstlineno + 4)
+        self.assertEqual(write["site"]["line"], overwrite.__code__.co_firstlineno + 2)
+
+    def test_interrupted_cleanup_cannot_leave_a_line_hook_in_the_next_test(self):
+        def update(helper, value):
+            global BASE
+            try:
+                return helper(value)
+            finally:
+                BASE = RATE
+
+        def size(value):
+            return len(value)
+
+        api = sys.monitoring
+        if api.get_tool(0) is not None or api.get_tool(5) is not None:
+            self.skipTest("requires listeners on either side of Why")
+        update, size = self.bind(update), self.bind(size)
+        self.shop.BASE = 0
+        self.start(self.shop)
+        with ExitStack() as stack:
+            def interrupt(code, line):
+                raise LookupError("collector stopped")
+
+            def activate():
+                api.use_tool_id(5, "interrupt")
+                stack.callback(api.free_tool_id, 5)
+                api.register_callback(5, api.events.LINE, interrupt)
+                stack.callback(api.register_callback, 5, api.events.LINE, None)
+                api.set_local_events(5, update.__code__, api.events.LINE)
+                stack.callback(api.set_local_events, 5, update.__code__, 0)
+
+            with self.builtin_listener(size, api.events.C_RAISE, activate), self.assertRaisesRegex(
+                    LookupError, "collector stopped"):
+                update(size, 0)
+        self.monitor.active = False
+        self.monitor.begin()
+        mask = api.get_local_events(self.monitor.tool, update.__code__)
+        self.assertFalse(mask & api.events.LINE)
+        self.assertTrue(mask & api.events.INSTRUCTION)
+        self.assertFalse(self.monitor.pending_calls)
+        self.assertEqual(update(size, (1,)), 1)
+        self.assertIn(("global", "rates.shop.RATE"), self.monitor.reads)
+        self.assertIn(("global", "rates.shop.BASE"), self.monitor.writes)
+
     def test_implicit_call_observes_the_earlier_write_in_execution_order(self):
         def update(start, amount):
             start()
@@ -752,6 +1048,32 @@ class CoverageStartTests(unittest.TestCase):
             self.assertEqual(self.monitor.writes["global", "rates.shop.RATE"]["site"]["line"],
                              update.__code__.co_firstlineno + 5)
 
+    def test_cleanup_does_not_inspect_code_on_a_bound_callable(self):
+        def update(helper):
+            global RATE
+            try:
+                return helper(2)
+            finally:
+                RATE = 8
+
+        inspected = []
+
+        class Callback:
+            def __call__(self, owner, value):
+                return value + 1
+
+            @property
+            def __code__(self):
+                inspected.append(self)
+                raise AssertionError("unexpected __code__ lookup")
+
+        update = self.bind(update)
+        self.start(self.shop)
+        self.assertEqual(update(MethodType(Callback(), self.shop)), 3)
+        self.assertFalse(inspected)
+        self.assertFalse(self.monitor.capture_limits())
+        self.assertIn(("global", "rates.shop.RATE"), self.monitor.writes)
+
     def test_warmed_arithmetic_helper_can_still_start_coverage(self):
         def add_one(value):
             return value + 1
@@ -958,3 +1280,309 @@ class CoverageStartTests(unittest.TestCase):
                 finally:
                     sys.settrace(None)
                 self.assertIn(key, self.monitor.reads)
+
+    def test_first_access_is_preserved_when_the_next_expression_raises(self):
+        def update(start, denominator):
+            global BASE
+            start()
+            BASE = RATE
+            return 1 // denominator
+
+        update = self.bind(update)
+        self.shop.BASE = 0
+        self.start(self.shop)
+        self.assertEqual(update(lambda: None, 1), 1)
+        self.monitor.active = False
+        self.monitor.begin()
+        with self.late_coverage(update) as start, self.assertRaises(ZeroDivisionError):
+            update(start, 0)
+        self.check_assignment(update, 3)
+
+    def test_coverage_starts_after_a_warm_call_before_the_helper_runs(self):
+        def update(helper, error):
+            global BASE
+            helper()
+            BASE = RATE
+            raise error
+
+        def helper():
+            return None
+
+        update, helper = self.bind(update), self.bind(helper)
+        self.shop.BASE = 0
+        self.start(self.shop)
+        with self.assertRaises(LookupError):
+            update(helper, LookupError())
+        self.monitor.active = False
+        self.monitor.begin()
+        with self.listener(update), self.listener(update), self.assertRaises(ValueError):
+            update(helper, ValueError())
+        self.check_assignment(update, 3)
+
+    def test_nested_calls_of_the_same_helper_keep_both_cleanup_paths(self):
+        def outer(worker, item):
+            try:
+                return worker(item) + BASE
+            except LookupError:
+                return BASE
+
+        def inner(worker, item):
+            global SAVED
+            try:
+                return worker(item)
+            finally:
+                SAVED = RATE
+
+        def size(item):
+            return len(item)
+
+        class Container:
+            def __len__(self):
+                return inner(size, Missing())
+
+        class Missing:
+            def __len__(self):
+                start()
+                raise LookupError("no inventory")
+
+        outer, inner, size = self.bind(outer), self.bind(inner), self.bind(size)
+        self.shop.SAVED = self.shop.BASE = 0
+        self.start(self.shop)
+        self.monitor.active = False
+        self.shop.BASE = 2
+        self.monitor.state.advance(RecordedTest("test_inventory", {"order": 2}), {})
+        self.monitor.begin()
+        with self.late_coverage(inner, outer) as start:
+            self.assertEqual(outer(size, Container()), 2)
+        self.assertEqual(self.shop.SAVED, 1)
+        read = self.monitor.reads["global", "rates.shop.BASE"]
+        self.assertEqual(read["site"]["line"], outer.__code__.co_firstlineno + 4)
+        self.check_assignment(inner, 5, "SAVED")
+        self.assertFalse(self.monitor.pending_calls)
+
+    def test_property_starts_coverage_before_an_exception_in_the_caller(self):
+        def update(product, failure):
+            global BASE
+            try:
+                _ = product.available
+                BASE = RATE
+                raise failure
+            finally:
+                product.finished = True
+
+        class Product:
+            @property
+            def available(self):
+                start()
+                return True
+
+        update = self.bind(update)
+        self.shop.BASE = 0
+        self.start(self.shop)
+        product = Product()
+        with self.late_coverage(update) as start, self.assertRaises(ValueError):
+            update(product, ValueError("inventory changed"))
+        self.assertTrue(product.finished)
+        self.check_assignment(update, 4)
+
+    def test_reentrant_call_cannot_blame_a_restored_alias(self):
+        def quote(gate, amount):
+            _ = -gate
+            return cfg.RATE + amount
+
+        def notify():
+            global BASE
+            BASE = 9
+
+        shop, east, west = self.shop, self.east, self.west
+        seen = []
+
+        class Gate:
+            def __neg__(self):
+                start()
+                shop.cfg = west
+
+        class Amount:
+            def __radd__(self, price):
+                seen.append(price)
+                shop.cfg = east
+                notify()
+                raise ValueError("cancel")
+
+        quote, notify = self.bind(quote), self.bind(notify)
+        self.shop.BASE = 0
+        self.start(self.east)
+        with self.late_coverage(quote) as start, self.assertRaisesRegex(ValueError, "cancel"):
+            quote(Gate(), Amount())
+        self.assertEqual(seen, [0])
+        self.assertIs(self.shop.cfg, self.east)
+        self.assertFalse(self.monitor.reads)
+        self.assertIn(("global", "rates.shop.BASE"), self.monitor.writes)
+
+    def test_rebound_owner_on_the_taken_branch_is_not_confirmed_at_unwind(self):
+        def quote(active):
+            if not active:
+                return 0
+            return cfg.RATE // 0
+
+        shop, east = self.shop, self.east
+
+        class Proxy:
+            @property
+            def RATE(self):
+                shop.cfg = east
+                seen.append("proxy")
+                return 17
+
+        seen = []
+        quote = self.bind(quote)
+        target = quote.__code__.co_firstlineno + 3
+
+        def replace(line):
+            if line == target:
+                self.shop.cfg = Proxy()
+
+        with self.listener(quote):
+            self.start(self.east)
+            self.assertEqual(quote(False), 0)
+            with self.listener(quote, on_line=replace), self.assertRaises(ZeroDivisionError):
+                quote(True)
+        self.assertEqual(seen, ["proxy"])
+        self.assertFalse(self.monitor.reads)
+
+    def test_exception_in_a_handler_does_not_confirm_the_skipped_assignment(self):
+        def update(start, error):
+            global BASE
+            try:
+                start()
+                raise error
+            except ValueError:
+                BASE = 1 // 0 + RATE
+            finally:
+                BASE = 19
+
+        self.shop.BASE = 0
+        update = self.bind(update)
+        self.start(self.shop)
+        with self.late_coverage(update) as start, self.assertRaises(ZeroDivisionError):
+            update(start, ValueError())
+        self.assertFalse(self.monitor.reads)
+        self.assertEqual(self.shop.BASE, 19)
+        self.assertEqual(self.monitor.writes["global", "rates.shop.BASE"]["site"]["line"],
+                         update.__code__.co_firstlineno + 8)
+
+    def test_guarded_handler_keeps_the_first_read_and_peer_events(self):
+        def quote(enabled, work):
+            if enabled:
+                try:
+                    return work()
+                except LookupError:
+                    if RATE:
+                        return 7
+            return 0
+
+        def run(reader):
+            with self.listener(reader) as first, ExitStack() as listeners:
+                def work():
+                    second = listeners.enter_context(self.listener(reader))
+                    captured.append(second)
+                    raise LookupError
+
+                captured = [first]
+                self.assertEqual(reader(False, work), 0)
+                self.assertEqual(reader(True, work), 7)
+            return captured
+
+        self.shop.RATE = 1
+        expected = run(self.bind(quote))
+        self.shop.RATE = 0
+        quote = self.bind(quote)
+        self.start(self.shop)
+        self.assertEqual(run(quote), expected)
+        self.assertEqual(self.monitor.reads["global", "rates.shop.RATE"]["site"]["line"],
+                         quote.__code__.co_firstlineno + 5)
+
+    def test_short_circuit_releases_the_line_listener_before_the_next_call(self):
+        def quote(box):
+            return box.value and cfg.RATE
+
+        class Box:
+            value = False
+
+        api = sys.monitoring
+        quote = self.bind(quote)
+        self.start(self.east)
+        box = Box()
+        for _ in range(4):
+            self.assertFalse(quote(box))
+            self.assertFalse(api.get_local_events(self.monitor.tool, quote.__code__) & api.events.LINE)
+        self.assertFalse(self.monitor.reads)
+        box.value = True
+        self.assertEqual(quote(box), 1)
+        self.assertEqual(set(self.monitor.reads), {("global", "rates.east.RATE")})
+        self.assertFalse(api.get_local_events(self.monitor.tool, quote.__code__) & api.events.LINE)
+
+    def test_temporary_profiler_preserves_the_receiver_on_error(self):
+        def quote(change, amount):
+            change()
+            return cfg.RATE + amount
+
+        def switch():
+            sys.setprofile(lambda *args: None)
+            try:
+                shop.cfg = self.west
+            finally:
+                sys.setprofile(previous)
+
+        class Amount:
+            def __radd__(self, price):
+                seen.append(price)
+                shop.cfg = east
+                raise ValueError("cancel")
+
+        shop, east = self.shop, self.east
+        previous = sys.getprofile()
+        seen = []
+        quote = self.bind(quote)
+        self.start(east, self.west)
+        with self.assertRaisesRegex(ValueError, "cancel"):
+            quote(switch, Amount())
+        self.assertIs(sys.getprofile(), previous)
+        self.assertIs(shop.cfg, east)
+        self.assertEqual(seen, [2])
+        self.assertEqual(set(self.monitor.reads), {("global", "rates.west.RATE")})
+
+    def check_after_interruption(self, quote):
+        class Product:
+            @property
+            def fee(self):
+                if first:
+                    start()
+                    raise LookupError("unavailable")
+                return 2
+
+        quote = self.bind(quote)
+        product = Product()
+        self.start(self.east)
+        first = True
+        with self.late_coverage(quote) as start, self.assertRaises(LookupError):
+            quote(product)
+        self.assertFalse(self.monitor.reads)
+        first = False
+        self.assertEqual(quote(product), 3)
+        self.assertEqual(set(self.monitor.reads), {("global", "rates.east.RATE")})
+        self.assertFalse(self.monitor.capture_limits())
+        api = sys.monitoring
+        self.assertFalse(api.get_local_events(self.monitor.tool, quote.__code__) & api.events.LINE)
+
+    def test_detached_coverage_after_a_property_raises_retries_the_next_call(self):
+        def quote(product):
+            return product.fee + cfg.RATE
+
+        self.check_after_interruption(quote)
+
+    def test_detached_coverage_before_a_branch_retries_the_taken_path(self):
+        def quote(product):
+            return product.fee and cfg.RATE + 2
+
+        self.check_after_interruption(quote)

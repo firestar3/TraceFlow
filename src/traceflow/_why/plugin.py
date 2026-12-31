@@ -42,14 +42,17 @@ class Why:
         self.count = 0
 
     @contextmanager
-    def _diagnostic(self, stage, stop=False):
+    def _diagnostic(self, stage):
         # Never wrap pytest's own execution here. Only observer errors are recoverable.
         try:
             yield
         except Exception as error:  # noqa: BLE001
-            self.errors.add(stage + " " + class_name(type(error)))
-            if stop:
-                self._stop()
+            self._record_error(stage, error)
+
+    def _record_error(self, stage, error, stop=False):
+        self.errors.add(stage + " " + class_name(type(error)))
+        if stop:
+            self._stop()
 
     def _stop(self):
         if self.monitor:
@@ -84,7 +87,7 @@ class Why:
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item):
         self.count += 1
-        with self._diagnostic("recording", stop=True):
+        try:
             if self.count == 1:
                 self.state = State(self.sources, self.config.getoption("traceflow_module"),
                                    self.config.getoption("traceflow_env"))
@@ -93,17 +96,21 @@ class Why:
             if self.monitor:
                 self.current = Test(item.nodeid, {"order": self.count, "outcome": "passed"})
                 self.monitor.begin()
+        except Exception as error:  # noqa: BLE001
+            self._record_error("recording", error, stop=True)
         try:
             yield
         finally:
             if self.monitor:
                 self.monitor.active = False
-                with self._diagnostic("state capture", stop=True):
+                try:
                     changed = self.state.advance(self.current, self.monitor.writes)
                     if changed or self.history is not None:
                         self.current.identify(item, self.sources)
                     if self.history is not None:
                         self.history.append(self.current)
+                except Exception as error:  # noqa: BLE001
+                    self._record_error("state capture", error, stop=True)
             self.current = None
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)

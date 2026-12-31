@@ -44,9 +44,8 @@ Both tests should pass. Why leaves the first report in place.
 
 ## Group related failures
 
-TraceFlow 2.1 can group one run as it finishes or read existing Why JSON
-from TraceFlow 2.0 and later. To try the unreleased version, install the
-checkout with `python -m pip install -e ".[pytest]"` in a virtual environment.
+TraceFlow 2.1 can group a run as it finishes or read saved Why JSON
+from TraceFlow 2.0 and later.
 
 In a disposable checkout with `TF_DEMO_PROMO` unset, add the
 [receipt test](../examples/shipping/receipt.py) to the shipping example.
@@ -114,8 +113,7 @@ or shuffle the order, rerun with a single worker using `-n0`.
 
 ## Find a failing order
 
-Shuffle and bisect require TraceFlow 2.1 or later. To try them from this
-checkout, run `python -m pip install -e ".[pytest]"` in a virtual environment.
+Shuffle and bisect require TraceFlow 2.1 or later.
 
 Add `--traceflow-shuffle=auto` to try another order. To
 repeat a run, pass the printed seed with the same test selection.
@@ -254,10 +252,16 @@ Module filters do not turn off process state tracking.
   the preceding test.
 
   A `finally` block can write a setting and immediately re-raise. Why may
-  briefly watch calls and returns in nearby project helpers so it can
-  resume observing cleanup when a tracer starts. That costs more in loops
-  that call a helper repeatedly. Why only records accesses on the test
-  thread. It leaves other tools' callbacks in place.
+  briefly watch calls and returns in nearby project helpers to catch that
+  write. A property or operator can also start coverage. In those cases
+  Why can listen for the next line in the calling function. On CPython
+  3.12–3.14, an exception that escapes the function can leave that check
+  armed until the next call or test boundary. If coverage has stopped,
+  Why checks the next call for the first successful read.
+
+  These checks add work in loops that repeatedly call a helper. Why
+  records accesses on the test thread and leaves other tools' callbacks
+  in place.
 
   If a new line collector is still visible when a test fails, the report
   warns that late coverage may hide source locations. This warning can
@@ -272,7 +276,9 @@ Module filters do not turn off process state tracking.
   changed some of the line-to-line transitions stored by coverage.py's
   `sysmon` backend. With Why active, the transitions matched coverage.py
   running alone. The covered lines and branch report agreed in all three
-  runs.
+  runs. A collector that disables each visited line can also receive
+  fewer repeat callbacks when a second collector starts. Compare the
+  set of covered lines if you only need to know which lines ran.
 
   On CPython 3.12 and 3.13, Why may need to check the branch on every
   call while it waits for that first read. If another helper reads
@@ -291,6 +297,12 @@ Module filters do not turn off process state tracking.
   before it returns, even when the caller gets the expected value. If
   Why cannot tell which object supplied the value, it omits that site,
   reports `attribute receiver not confirmed` and watches the next call.
+- **Unusual module globals** can make a write location ambiguous. If a
+  non-string key in `globals()` collides with a setting name, Python can
+  run custom equality code during assignment or deletion. If that code
+  raises or writes the same setting, Why can point to an attempted or
+  superseded write. The test-boundary snapshots still show the change
+  that survived teardown.
 - **Repeated reads** keep the first observed location for each changed
   setting in a test. For example, a pricing helper might read its regular
   rate thousands of times before it reads a changed discount. Why can skip

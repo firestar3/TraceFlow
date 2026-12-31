@@ -39,9 +39,8 @@ jobs:
           retention-days: 5
 ```
 
-The example targets 2.1.0. Until release, install the local wheel with
-the pytest extra or run `python -m pip install -e ".[pytest]"` from a
-TraceFlow checkout. Install your project's test dependencies as usual.
+The example pins TraceFlow 2.1.0. Install your project's test dependencies
+before running pytest.
 
 The grouped report covers just the failing session. For a short Markdown
 summary of several saved reports, use a fresh directory for each job.

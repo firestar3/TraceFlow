@@ -97,11 +97,18 @@ def straight_events(code, events):
     return mask
 
 
-_ARITHMETIC = bytes(dis.opmap[name] for name in (
+_SIMPLE = bytes(dis.opmap[name] for name in (
     "CACHE", "RESUME", "NOP", "LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_SMALL_INT",
-    "LOAD_CONST", "RETURN_CONST", "RETURN_VALUE", "UNARY_NEGATIVE", "UNARY_INVERT",
-    "UNARY_POSITIVE", "BINARY_OP", "EXTENDED_ARG",
+    "LOAD_CONST", "RETURN_CONST", "RETURN_VALUE", "EXTENDED_ARG",
 ) if name in dis.opmap)
+_ARITHMETIC = _SIMPLE + bytes(dis.opmap[name] for name in (
+    "UNARY_NEGATIVE", "UNARY_INVERT", "UNARY_POSITIVE", "BINARY_OP",
+) if name in dis.opmap)
+
+
+def plain_return(code):
+    """A constant or argument can be returned without invoking application code."""
+    return not code.co_names and not code.co_code[::2].translate(None, _SIMPLE)
 
 
 def numeric_expression(code):
@@ -111,9 +118,17 @@ def numeric_expression(code):
             and all(c is None or type(c) is int or type(c) is float for c in code.co_consts))
 
 
-_OPERATORS = (
-    "BINARY_OP", "BINARY_SUBSCR", "UNARY_NEGATIVE", "UNARY_POSITIVE", "UNARY_INVERT", "COMPARE_OP", "CONTAINS_OP"
-)
+_LOCAL_EXCEPTIONS = sys.version_info >= (3, 15)
+_IMPLICIT_CALLS = frozenset((
+    "LOAD_ATTR", "STORE_ATTR", "BINARY_SUBSCR", "BINARY_SLICE", "STORE_SUBSCR", "DELETE_SUBSCR",
+    "UNARY_NEGATIVE", "UNARY_POSITIVE", "UNARY_INVERT", "COMPARE_OP", "CONTAINS_OP", "TO_BOOL",
+))
+_PLAIN_STEPS = frozenset((
+    "LOAD_CONST", "LOAD_SMALL_INT", "LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_DEREF", "LOAD_GLOBAL",
+    "LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW", "COPY", "SWAP", "NOP", "PUSH_NULL",
+    "RETURN_CONST", "RETURN_VALUE", "YIELD_VALUE", "RESUME", "RERAISE", "CALL", "CALL_KW", "CALL_FUNCTION_EX",
+    "POP_JUMP_IF_NONE", "POP_JUMP_IF_NOT_NONE", "JUMP_FORWARD", "JUMP_BACKWARD", "JUMP_BACKWARD_NO_INTERRUPT",
+))
 _Window = namedtuple("_Window", "cursor limit only_read")
 
 
@@ -122,31 +137,55 @@ def _sites(offsets):
     return tuple(offsets) if len(offsets) <= 8 else frozenset(offsets)
 
 
+def _implicit_sites(code, instructions, limit):
+    """A descriptor, operator or overwritten local can start coverage without a CALL event."""
+    offsets = []
+    bound = set(code.co_varnames[:code.co_argcount + code.co_kwonlyargcount])
+    for op in instructions:
+        if op.offset >= limit:
+            break
+        if op.opcode in dis.hasjrel or op.is_jump_target:
+            bound.clear()
+        if op.opname == "STORE_FAST":
+            if op.argval not in bound:
+                bound.add(op.argval)
+                continue
+        elif op.opname not in _IMPLICIT_CALLS and not (op.opname == "BINARY_OP" and op.argrepr == "[]"):
+            continue
+        offsets.append(op.offset)
+    return _sites(offsets)
+
+
 class LinePlan:
     """Track direct accesses along the executed path without retaining user frames."""
 
     __slots__ = (
-        "abrupt", "actions", "aliases", "calls", "cursor", "direct", "ends", "entry", "exits", "first",
-        "frame", "guarded", "handlers", "implicit", "limit", "loads", "lower", "mask", "offsets",
-        "owners", "paired", "parents", "peers", "return_sites", "shared", "silent", "single", "split",
-        "start", "stops", "trailing", "windows", "witness",
+        "abrupt", "actions", "aliases", "calls", "cleanup", "cursor", "direct", "ends", "entry", "exits",
+        "first", "frame", "guarded", "handlers", "implicit", "late_exceptions", "limit", "loads", "lower",
+        "mask", "offsets", "owners", "paired", "parents", "peers", "plain_writer", "protected_frame",
+        "return_sites", "risks", "shared", "silent", "single", "split", "start", "stops", "trailing",
+        "uncertain", "windows", "witness",
     )
 
     def __init__(self, code, instructions, actions, events, branches):
         self.offsets = tuple(actions)
         self.actions = actions
         self.loads = None
+        self.uncertain = None
+        self.late_exceptions = ()
         self.aliases = None
-        self.handlers = ()
-        if code.co_exceptiontable:
-            self.handlers = tuple(sorted({e.target for e in dis.Bytecode(code).exception_entries}))
+        self.risks = ()
+        self.plain_writer = False
+        entries = dis.Bytecode(code).exception_entries if code.co_exceptiontable else ()
+        self.handlers = tuple(sorted({entry.target for entry in entries})) if entries else ()
         self.entry = False
         self.exits = None
         self.abrupt = False
         self.shared = False
         self.trailing = 0
         self.implicit = False
-        self._layout(code, instructions, events, branches)
+        needs_helper = self._layout(code, instructions, events, branches)
+        self._guards(code, instructions, events, entries, needs_helper)
         self.owners = {} if self.loads else None
         self.cursor = self.start = self.limit = 0
         self.reset()
@@ -158,6 +197,9 @@ class LinePlan:
         exits = {}
         resume = previous = None
         pending = dirty = False
+        barrier = called = False
+        needs_helper = False
+        seen = set() if not _LOCAL_EXCEPTIONS and not self.handlers else None
         for op in instructions:
             if op.opname == "EXTENDED_ARG":
                 continue
@@ -168,6 +210,16 @@ class LinePlan:
                 if self.aliases is None:
                     self.aliases = {}
                 self.aliases[op.offset] = previous.offset
+            if dirty and op.opname not in _PLAIN_STEPS:
+                self.implicit = True
+            if seen is not None:
+                if dirty and called and not needs_helper:
+                    needs_helper = (
+                        op.opname == "LOAD_GLOBAL" and op.argval not in seen
+                        or op.opname == "BINARY_OP" and op.argrepr in ("/", "//", "%")
+                    )
+                if op.opname in ("LOAD_GLOBAL", "STORE_GLOBAL"):
+                    seen.add(op.argval)
             transfer = True
             if op.opcode in dis.hasjrel:
                 if op.opname in _JUMPS:
@@ -189,15 +241,19 @@ class LinePlan:
                 mask |= events.PY_RESUME
                 if pending:
                     mask |= events.PY_YIELD
-            elif op.opname == "RERAISE":
+            elif op.opname in ("RERAISE", "RAISE_VARARGS"):
                 self.abrupt |= pending
-            elif op.opname not in ("RAISE_VARARGS", "RESUME"):
+                if called and pending and seen is not None:
+                    needs_helper = True
+            elif op.opname != "RESUME":
                 transfer = False
             if transfer:
+                if seen:
+                    seen.clear()
                 stops.append(op.offset)
                 if pending:
                     ends.append(op.offset)
-                pending = dirty = False
+                pending = dirty = barrier = called = False
             elif op.opcode in _CALLS and pending:
                 mask |= events.CALL
                 calls.append(op.offset)
@@ -205,15 +261,23 @@ class LinePlan:
             action = self.actions.get(op.offset)
             if action:
                 pending = True
-                dirty |= not action[0]
+                dirty = True
+                if called and (action[2] or self.handlers and not _LOCAL_EXCEPTIONS):
+                    needs_helper = True
                 if action[2]:
                     if self.loads is None:
                         self.loads = {}
                     self.loads[previous.offset] = action[2], action[1] if action[0] else None
+                    if barrier:
+                        if self.uncertain is None:
+                            self.uncertain = {}
+                        self.uncertain[op.offset] = previous.offset
                     if op.starts_line or op.positions.lineno != previous.positions.lineno:
                         split.append(op.offset)
-            if pending and op.opname in _OPERATORS:
-                self.implicit |= dirty
+            if op.opcode in _CALLS:
+                called = True
+            if not transfer and (called or op.opname not in _PLAIN_STEPS):
+                barrier = True
             previous = op
         if exits and len(exits) == len(self.offsets) and not self.handlers:
             self.exits = exits
@@ -222,6 +286,7 @@ class LinePlan:
         self.ends = _sites(ends)
         self.calls = _sites(calls)
         self._transfers(events, mask, resume, returns, paired)
+        return needs_helper
 
     def _transfers(self, events, mask, resume, returns, paired):
         if len(self.offsets) == 1:
@@ -248,14 +313,44 @@ class LinePlan:
                 event = self.actions[self.offsets[0]]
                 if event[0] and event[2] is None:
                     self.direct = event[1]
-        if mask & events.PY_RESUME:
-            self.exits = None
-        self.abrupt = bool(self.abrupt and self.handlers and not mask & events.PY_RESUME)
-        if self.abrupt:
-            mask |= events.CALL
-            if self.entry:
-                mask |= events.PY_START
         self.mask = mask
+
+    def _guards(self, code, instructions, events, entries, needs_helper):
+        """Use local exception events when available. Older versions need the helper's return."""
+        self.cleanup = False
+        if self.mask & events.PY_RESUME:
+            self.exits = self.uncertain = None
+            self.abrupt = False
+            return
+
+        if _LOCAL_EXCEPTIONS:
+            if self.guarded and self.return_sites and len(self.ends) == len(self.return_sites):
+                self.witness |= events.PY_UNWIND
+            elif (entries and not self.abrupt and not needs_helper and not self.first and self.stops
+                  and self.stops[0] < entries[0].start):
+                self.late_exceptions = tuple(
+                    (self.stops[bisect_left(self.stops, entry.start) - 1], entry.end) for entry in entries
+                )
+            else:
+                self.mask |= events.PY_UNWIND
+                if entries:
+                    self.mask |= events.EXCEPTION_HANDLED
+            if self.abrupt and not self.loads:
+                self.abrupt = False
+                self.implicit = True
+        elif not entries:
+            self.abrupt = False
+
+        self.cleanup = self.abrupt and bool(entries)
+        self.abrupt |= needs_helper
+        if self.abrupt:
+            self.mask |= events.CALL
+        if self.uncertain or (self.abrupt and entries and not _LOCAL_EXCEPTIONS):
+            limit = self.offsets[-1] if entries else max(self.uncertain.values())
+            self.risks = _implicit_sites(code, instructions, limit)
+            self.abrupt |= bool(self.risks)
+        if self.abrupt and self.entry:
+            self.mask |= events.PY_START
 
     def guard_returns(self, events, entering):
         if self.return_sites:
@@ -266,7 +361,7 @@ class LinePlan:
                 self.paired = _sites(self.stops)
 
     def reset(self):
-        self.peers = None
+        self.peers = self.protected_frame = None
         self.frame = self.parents = self.silent = None
         if self.owners:
             self.owners.clear()

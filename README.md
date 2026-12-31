@@ -13,10 +13,9 @@ You can still [compare performance between two runs](#catch-a-regression-before-
 [trace a script without editing it](#trace-your-own-project).
 The CLI and decorators use only the Python standard library.
 
-**In the 2.1 checkout** you can [group failures by the earlier test they share](#group-failures),
-search for a failing sequence and [profile a slow line](#find-a-hot-line).
-To try these features before release, install the checkout in a virtual
-environment with `python -m pip install -e ".[pytest]"`.
+**New in 2.1** · [Group failures by the earlier test they share](#group-failures),
+[narrow a failing test order](https://github.com/firestar3/TraceFlow/blob/v2.1.0/docs/why.md#narrow-a-failure-with-no-obvious-change)
+and [profile a slow line](#find-a-hot-line).
 
 ## Find a test order dependency
 
@@ -89,8 +88,8 @@ project without running pytest.
 traceflow triage .traceflow --html groups.html
 ```
 
-[Try two failures caused by one promotion fixture](docs/why.md#group-related-failures)
-or [add a group summary to CI](docs/ci.md#investigate-a-test-order-failure).
+[Try two failures caused by one promotion fixture](https://github.com/firestar3/TraceFlow/blob/v2.1.0/docs/why.md#group-related-failures)
+or [add a group summary to CI](https://github.com/firestar3/TraceFlow/blob/v2.1.0/docs/ci.md#investigate-a-test-order-failure).
 
 ## Find a hot line
 
@@ -100,7 +99,6 @@ Try the bundled checkout first.
 ```bash
 python -m pip install --upgrade traceflow-py
 traceflow --profile --demo --html profile.html --json profile.json
-traceflow --profile --threads --root . --html workers.html app.py
 ```
 
 Open `profile.html` locally. Select a path in the flame graph to zoom in.
@@ -109,10 +107,17 @@ Switch to **Callers** to start from the most expensive functions. In
 Wall-clock samples include waits and can miss short calls. Use the exact
 tracer below when counts matter.
 
+To include worker threads in your own program, replace `app.py` with
+your script's path.
+
+```bash
+traceflow --profile --threads --root . --html workers.html app.py
+```
+
 Both modes can write `--speedscope run.speedscope.json`. Compare two
 sampled JSON files with `traceflow diff before.json after.json` to see
 estimated self time and each function's share of the recording.
-The [profiling guide](docs/profiling.md) covers the Python context manager,
+The [profiling guide](https://github.com/firestar3/TraceFlow/blob/v2.1.0/docs/profiling.md) covers the Python context manager,
 thread selection, report privacy and measurement limits.
 
 ## Try the demo
@@ -124,6 +129,7 @@ python -m traceflow --demo --html checkout.html
 
 Trace comparisons and pytest call reports require **1.10.0 or later**.
 Order diagnostics require **2.0.0 or later**.
+Failure grouping, order reduction and sampling require **2.1.0 or later**.
 Run `python -m traceflow --version` to check your install.
 
 Open `checkout.html` in your browser. Search for `KeyError` to find a cache miss.

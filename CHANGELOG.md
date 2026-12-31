@@ -1,6 +1,19 @@
 # TraceFlow releases
 
-## 2.1.0 · Unreleased
+## 2.1.0 · December 31, 2026
+
+If several failures point to the same fixture, open `.traceflow/triage.html`
+to see which setting changed and where the failing tests first read it.
+The following command records one run and preserves pytest's exit status.
+
+```bash
+python -m pip install --upgrade "traceflow-py[pytest]==2.1.0"
+python -m pytest --traceflow=why --traceflow-triage
+```
+
+[Try a failing pair](https://github.com/firestar3/TraceFlow/blob/v2.1.0/docs/why.md#try-a-failing-pair)
+· [Profile a script](https://github.com/firestar3/TraceFlow/blob/v2.1.0/docs/profiling.md)
+· [Add a CI summary](https://github.com/firestar3/TraceFlow/blob/v2.1.0/docs/ci.md)
 
 ### Investigate pytest failures
 
@@ -24,8 +37,10 @@
   thousands of times and still report its first use of a discount.
 - Why can recover first reads and cleanup writes when coverage starts
   mid-test on CPython 3.12 and later. It follows the executed path across
-  branches, calls and generator resumes. Reports flag conflicting
-  instruction listeners and late coverage that may hide locations.
+  branches, nested exception handlers, properties and generator resumes.
+  If a property starts coverage and raises, Why checks the next call
+  after coverage stops. Reports flag conflicting instruction listeners
+  and late coverage that may hide locations.
 - Why reuses snapshots and reader analysis for unchanged helpers. It
   rechecks mutable settings in large modules and refreshes class ownership
   when `__module__` changes in place. Replacing a class at a recycled
