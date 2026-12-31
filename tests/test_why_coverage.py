@@ -1530,6 +1530,67 @@ class CoverageStartTests(unittest.TestCase):
         self.assertEqual(set(self.monitor.reads), {("global", "rates.east.RATE")})
         self.assertFalse(api.get_local_events(self.monitor.tool, quote.__code__) & api.events.LINE)
 
+    def test_brief_profiler_does_not_hide_the_next_module_read(self):
+        def quote(product):
+            return product.fee + cfg.RATE
+
+        def restore(name):
+            if name != "RATE":
+                raise AttributeError(name)
+            shop.cfg = east
+            return 1
+
+        class Product:
+            @property
+            def fee(self):
+                sys.setprofile(lambda *args: None)
+                sys.setprofile(previous)
+                shop.cfg = other
+                return 2
+
+        previous = sys.getprofile()
+        shop, east = self.shop, self.east
+        other = ModuleType("other")
+        other.__getattr__ = restore
+        quote = self.bind(quote)
+        self.start(east)
+        self.assertEqual(quote(Product()), 3)
+        self.assertIs(shop.cfg, east)
+        self.assertFalse(self.monitor.reads)
+        self.assertIs(sys.getprofile(), previous)
+
+        shop.fee = 2
+        self.assertEqual(quote(shop), 3)
+        self.assertIn(("global", "rates.east.RATE"), self.monitor.reads)
+
+    def test_profiler_started_in_a_property_does_not_hide_later_writes(self):
+        def update(product):
+            cfg.RATE = product.fee
+
+        def profile(*args):
+            pass
+
+        class Product:
+            @property
+            def fee(self):
+                sys.setprofile(profile)
+                return 2
+
+        update = self.bind(update)
+        self.start(self.east)
+        previous = sys.getprofile()
+        self.shop.fee = 3
+        with self.listener(update):
+            try:
+                update(Product())
+                self.assertEqual(self.east.RATE, 2)
+                update(self.shop)
+                self.assertIs(sys.getprofile(), profile)
+            finally:
+                sys.setprofile(previous)
+        self.assertEqual(self.east.RATE, 3)
+        self.assertIn(("global", "rates.east.RATE"), self.monitor.writes)
+
     def test_temporary_profiler_preserves_the_receiver_on_error(self):
         def quote(change, amount):
             change()

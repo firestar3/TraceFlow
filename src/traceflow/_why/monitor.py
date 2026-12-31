@@ -776,6 +776,7 @@ class Monitor:
                 plan.owners.pop(("global", name), None)
             if plan.uncertain and at in plan.uncertain and plan.owners.get(_LAST_RECEIVER_LOAD) != plan.uncertain[at]:
                 self.hidden_receiver = True
+                self._restore_loads(id(frame.f_code))
                 continue
             if receiver is None or plan.owners.get(receiver) == id(_owner(frame, receiver)):
                 self._access(frame, bool(read), name, receiver, filename, line)
