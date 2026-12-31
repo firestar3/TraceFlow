@@ -194,10 +194,10 @@ class LinePlan:
 
     __slots__ = (
         "abrupt", "actions", "aliases", "calls", "cleanup", "cursor", "direct", "ends", "entry", "exits",
-        "first", "frame", "guarded", "handlers", "implicit", "late_exceptions", "limit", "loads", "lower",
-        "mask", "offsets", "owners", "paired", "parents", "peers", "plain_writer", "protected_frame",
-        "return_sites", "risks", "shared", "silent", "single", "split", "start", "stops", "trailing",
-        "uncertain", "windows", "witness",
+        "first", "frame", "guarded", "handlers", "implicit", "indirect_resume", "late_exceptions", "limit",
+        "loads", "lower", "mask", "offsets", "owners", "paired", "parents", "peers", "plain_writer",
+        "protected_frame", "return_sites", "risks", "shared", "silent", "single", "split", "start", "stops",
+        "trailing", "uncertain", "windows", "witness",
     )
 
     def __init__(self, code, instructions, actions, events, branches):
@@ -352,19 +352,27 @@ class LinePlan:
         """Use local exception events when available. Older versions need the helper's return."""
         self.cleanup = False
         if self.mask & events.PY_RESUME:
-            self.exits = self.uncertain = None
+            self.exits = None
             self.abrupt = False
+            if self.uncertain:
+                # SEND and exception handlers can reach a later load without a branch callback.
+                self.indirect_resume = (
+                    bool(self.handlers and self.handlers[0] < self.offsets[-1])
+                    or any(op.opname == "SEND" for op in instructions)
+                )
             return
 
+        if (entries and not self.abrupt and not needs_helper and not self.first and self.stops
+                and self.stops[0] < entries[0].start and (_LOCAL_EXCEPTIONS or not self.loads)):
+            self.late_exceptions = tuple(
+                (self.stops[bisect_left(self.stops, entry.start) - 1], entry.end) for entry in entries
+            )
+            if not hasattr(events, "BRANCH_LEFT"):
+                self.paired = _sites(self.stops)
         if _LOCAL_EXCEPTIONS:
             if self.guarded and self.return_sites and len(self.ends) == len(self.return_sites):
                 self.witness |= events.PY_UNWIND
-            elif (entries and not self.abrupt and not needs_helper and not self.first and self.stops
-                  and self.stops[0] < entries[0].start):
-                self.late_exceptions = tuple(
-                    (self.stops[bisect_left(self.stops, entry.start) - 1], entry.end) for entry in entries
-                )
-            else:
+            elif not self.late_exceptions:
                 self.mask |= events.PY_UNWIND
                 if entries:
                     self.mask |= events.EXCEPTION_HANDLED

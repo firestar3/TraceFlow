@@ -47,7 +47,7 @@ class CoverageStartTests(unittest.TestCase):
         self.monitor.begin()
 
     @contextmanager
-    def listener(self, *functions, on_line=None, returns=False, on_start=False):
+    def listener(self, *functions, on_line=None, extra_events=0, on_start=False):
         api = sys.monitoring
         slot = next((i for i in (2, 1, 5) if api.get_tool(i) is None), None)
         if slot is None:
@@ -68,7 +68,7 @@ class CoverageStartTests(unittest.TestCase):
         event = api.events.LINE
         try:
             api.register_callback(slot, event, cover)
-            mask = event | api.events.PY_RETURN if returns else event
+            mask = event | extra_events
             if on_start:
                 api.register_callback(slot, api.events.PY_START, start)
             for function in functions:
@@ -308,7 +308,7 @@ class CoverageStartTests(unittest.TestCase):
             return BASE
 
         def collect(reader):
-            with self.listener(reader, returns=True) as first:
+            with self.listener(reader, extra_events=sys.monitoring.events.PY_RETURN) as first:
                 self.assertIsNone(reader(None))
                 with self.listener(reader) as second:
                     self.assertEqual(reader(True), 1)
@@ -1510,6 +1510,42 @@ class CoverageStartTests(unittest.TestCase):
         self.assertEqual(self.monitor.reads["global", "rates.shop.RATE"]["site"]["line"],
                          quote.__code__.co_firstlineno + 5)
 
+    def test_handler_read_at_return_survives_a_second_collector(self):
+        def quote(active, work):
+            if not active:
+                return 0
+            try:
+                return work()
+            except:  # noqa: E722 - a typed handler adds a branch event before the read
+                return RATE
+
+        def run(reader, fail):
+            extra = sys.monitoring.events.EXCEPTION_HANDLED if sys.version_info >= (3, 15) else 0
+            with self.listener(reader, extra_events=extra) as first, ExitStack() as stack:
+                def work():
+                    collected.append(stack.enter_context(self.listener(reader)))
+                    if fail:
+                        raise LookupError
+                    return 9
+
+                collected = [first]
+                self.assertEqual(reader(False, work), 0)
+                self.assertEqual(reader(True, work), 1 if fail else 9)
+            return collected
+
+        self.shop.RATE = 1
+        expected = run(self.bind(quote), True)
+        self.shop.RATE = 0
+        quote = self.bind(quote)
+        self.start(self.shop)
+        self.assertEqual(run(quote, True), expected)
+        self.assertEqual(self.monitor.reads["global", "rates.shop.RATE"]["site"]["line"],
+                         quote.__code__.co_firstlineno + 6)
+        self.monitor.active = False
+        self.monitor.begin()
+        run(quote, False)
+        self.assertFalse(self.monitor.reads)
+
     def test_short_circuit_releases_the_line_listener_before_the_next_call(self):
         def quote(box):
             return box.value and cfg.RATE
@@ -1561,6 +1597,76 @@ class CoverageStartTests(unittest.TestCase):
 
         shop.fee = 2
         self.assertEqual(quote(shop), 3)
+        self.assertIn(("global", "rates.east.RATE"), self.monitor.reads)
+
+    def swapping_product(self):
+        shop, east = self.shop, self.east
+
+        class Other:
+            @property
+            def RATE(self):
+                shop.cfg = east
+                return 17
+
+            @RATE.setter
+            def RATE(self, value):
+                shop.cfg = east
+
+        class Product:
+            @property
+            def fee(self):
+                previous = sys.getprofile()
+                sys.setprofile(lambda *args: None)
+                sys.setprofile(previous)
+                shop.cfg = Other()
+                return 2
+
+        return Product()
+
+    def test_generator_does_not_credit_a_restored_receiver_at_yield(self):
+        def prices(product):
+            yield product.fee + cfg.RATE
+            cfg.RATE = product.fee
+            yield 0
+
+        prices = self.bind(prices)
+        self.start(self.east)
+        self.assertEqual(list(prices(self.swapping_product())), [19, 0])
+        self.assertIs(self.shop.cfg, self.east)
+        self.assertEqual(self.east.RATE, 1)
+        self.assertFalse(self.monitor.reads)
+        self.assertFalse(self.monitor.writes)
+
+        self.shop.fee = 3
+        self.assertEqual(list(prices(self.shop)), [4, 0])
+        key = ("global", "rates.east.RATE")
+        self.assertEqual(self.monitor.reads[key]["site"]["line"], prices.__code__.co_firstlineno + 1)
+        self.assertEqual(self.monitor.writes[key]["site"]["line"], prices.__code__.co_firstlineno + 2)
+
+    def test_coroutine_retries_a_hidden_receiver_after_await(self):
+        class Wait:
+            def __await__(self):
+                yield
+
+        async def quote(wait, product):
+            await wait
+            return product.fee + cfg.RATE
+
+        def run(product):
+            task = quote(Wait(), product)
+            self.addCleanup(task.close)
+            self.assertIsNone(task.send(None))
+            with self.assertRaises(StopIteration) as done:
+                task.send(None)
+            return done.exception.value
+
+        quote = self.bind(quote)
+        self.start(self.east)
+        self.assertEqual(run(self.swapping_product()), 19)
+        self.assertIs(self.shop.cfg, self.east)
+        self.assertFalse(self.monitor.reads)
+        self.shop.fee = 3
+        self.assertEqual(run(self.shop), 4)
         self.assertIn(("global", "rates.east.RATE"), self.monitor.reads)
 
     def test_profiler_started_in_a_property_does_not_hide_later_writes(self):

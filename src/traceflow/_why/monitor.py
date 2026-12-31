@@ -595,14 +595,17 @@ class Monitor:
             if plan:
                 if plan.frame is not None or plan.parents:
                     self._switch(plan, sys._getframe(1))
+                window = plan.first if not offset else plan.window(offset + 2)
                 interrupted = plan.abrupt and key in self.cleanup.waiting
                 if interrupted:
                     self.cleanup.restore(key)
                 if plan.abrupt and not plan.shared:
                     self.cleanup.refresh(key, retry_loads=interrupted)
+                elif plan.uncertain and plan.mask & self.api.events.PY_RESUME:
+                    if window or plan.indirect_resume:
+                        self._restore_loads(key)
                 elif sys.version_info < (3, 15) and plan.handlers and not plan.shared:
                     self._restore_loads(key, entering=True)
-                window = plan.first if not offset else plan.window(offset + 2)
                 if window and (window.only_read is None or window.only_read in self.unread):
                     self._begin_segment(plan, sys._getframe(1), offset, window)
                     self.covered_calls.add(key)
@@ -1178,15 +1181,18 @@ class Monitor:
 
     def _enter_handler(self, plan, key, code, frame, destination, enabled):
         """A branch can enter a try block whose only tracked action is in an except clause."""
-        events = self.api.events
-        if self.targets[key] & events.EXCEPTION_HANDLED:
-            return
-        self._delayed(key, code, events.EXCEPTION_HANDLED | events.PY_UNWIND)
-        if self.targets[key] & events.EXCEPTION_HANDLED:
-            plan.protected_frame = id(frame)
-            self.covered_calls.add(key)
-        elif not enabled and not plan.loads:
-            self._begin_segment(plan, frame, destination, (len(plan.offsets), destination - 1, None))
+        if sys.version_info >= (3, 15):
+            events = self.api.events
+            if self.targets[key] & events.EXCEPTION_HANDLED:
+                return
+            self._delayed(key, code, events.EXCEPTION_HANDLED | events.PY_UNWIND)
+            if self.targets[key] & events.EXCEPTION_HANDLED:
+                plan.protected_frame = id(frame)
+                self.covered_calls.add(key)
+                return
+        if not enabled and not plan.loads:
+            # Only a transfer into a handler can give this empty segment a valid limit.
+            self._begin_segment(plan, frame, destination, (0, -1, None))
             self.covered_calls.add(key)
 
     def _branch(self, code, offset, destination):
