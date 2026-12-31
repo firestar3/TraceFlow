@@ -234,6 +234,9 @@ class LinePlan:
         needs_helper = False
         seen = set() if not _LOCAL_EXCEPTIONS and not self.handlers else None
         for op in instructions:
+            # A branch listener can replace the receiver before either path loads it.
+            if op.is_jump_target:
+                barrier = True
             if op.opname == "EXTENDED_ARG":
                 continue
             if previous and previous.opname == "RESUME" and not previous.arg:
@@ -286,7 +289,8 @@ class LinePlan:
                 stops.append(op.offset)
                 if pending:
                     ends.append(op.offset)
-                pending = dirty = barrier = called = False
+                pending = dirty = called = False
+                barrier = op.opcode in dis.hasjrel
             elif op.opcode in _CALLS and pending:
                 mask |= events.CALL
                 calls.append(op.offset)
@@ -389,6 +393,12 @@ class LinePlan:
         if self.uncertain or (self.abrupt and entries and not _LOCAL_EXCEPTIONS):
             limit = self.offsets[-1] if entries else max(self.uncertain.values())
             self.risks = _implicit_sites(code, instructions, limit)
+            if self.guarded and self.risks:
+                # Each branch rechecks listeners. Only calls before a load in the same block need watching.
+                last_load = {bisect_left(self.stops, pos): pos for pos in self.uncertain.values()}
+                self.risks = _sites([
+                    pos for pos in self.risks if pos < last_load.get(bisect_left(self.stops, pos), -1)
+                ])
             self.abrupt |= bool(self.risks)
         if self.abrupt and self.entry:
             self.mask |= events.PY_START

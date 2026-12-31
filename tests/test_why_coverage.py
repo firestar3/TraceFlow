@@ -1427,6 +1427,67 @@ class CoverageStartTests(unittest.TestCase):
         self.assertFalse(self.monitor.reads)
         self.assertIn(("global", "rates.shop.BASE"), self.monitor.writes)
 
+    def test_branch_listener_cannot_credit_a_restored_receiver(self):
+        def quote(skip):
+            if skip:
+                return 0
+            return cfg.RATE
+
+        reader = self.bind(quote)
+        self.start(self.east)
+        for _ in range(16):
+            self.assertEqual(reader(True), 0)
+
+        shop, east = self.shop, self.east
+
+        class Proxy:
+            @property
+            def RATE(self):
+                shop.cfg = east
+                return 17
+
+        def replace(line):
+            if line == quote.__code__.co_firstlineno + 3:
+                shop.cfg = Proxy()
+                listeners.enter_context(self.listener(reader))
+
+        with ExitStack() as listeners, self.listener(reader, on_line=replace):
+            self.assertEqual(reader(False), 17)
+            self.assertIs(shop.cfg, east)
+            self.assertFalse(self.monitor.reads)
+        self.assertEqual(reader(False), 1)
+        self.assertIn(("global", "rates.east.RATE"), self.monitor.reads)
+
+    def test_multiline_reader_keeps_both_branches_after_a_test_reset(self):
+        def quote(discount):
+            if discount:
+                return (
+                    cfg
+                    .RATE
+                )
+            return (
+                cfg
+                .BASE
+            )
+
+        reader = self.bind(quote)
+        self.east.BASE = 0
+        self.start(self.east)
+        self.monitor.active = False
+        self.east.BASE = 7
+        self.monitor.state.advance(RecordedTest("prices", {}), {})
+        self.monitor.begin()
+        self.assertEqual(reader(False), 7)
+        with self.listener(reader):
+            self.assertEqual(reader(True), 1)
+            self.assertEqual(reader(True), 1)
+            self.monitor.active = False
+            self.monitor.begin()
+            self.assertEqual(reader(True), 1)
+            self.assertEqual(reader(False), 7)
+        expected = {("global", "rates.east.BASE"), ("global", "rates.east.RATE")}
+        self.assertEqual(set(self.monitor.reads), expected)
+
     def test_rebound_owner_on_the_taken_branch_is_not_confirmed_at_unwind(self):
         def quote(active):
             if not active:

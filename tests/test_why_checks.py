@@ -663,6 +663,8 @@ class MonitoringTests(unittest.TestCase):
         for _ in range(10):
             self.assertTrue(choose_flag(False))
         self.assertEqual(set(self.monitor.reads), {flag})
+        events = sys.monitoring.get_local_events(self.monitor.tool, choose_flag.__code__)
+        self.assertFalse(events & sys.monitoring.events.PY_START)
         Settings.regular = True
         self.monitor.active = False
         self.state.advance(RecordedTest("new setting", {}), self.monitor.writes)

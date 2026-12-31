@@ -390,7 +390,10 @@ class Monitor:
 
     def _unwatch(self, key, rearm=False):
         code = self.codes[key]
-        if key in self.memory or key in self.pending_calls:
+        # Rejoining a lone line collector can hide the next multiline receiver load.
+        if key in self.index.split and self.targets.get(key, 0) & self.api.events.LINE:
+            self._target(code, self.api.events.LINE)
+        elif key in self.memory or key in self.pending_calls:
             self._target(code, 0)
         else:
             self.api.set_local_events(self.tool, code, 0)
