@@ -6,7 +6,7 @@ import sys
 from collections import namedtuple
 from types import FunctionType, MethodType
 
-from .instructions import numeric_expression, plain_return
+from .instructions import may_call_implicitly, numeric_expression, plain_return
 
 SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 _MAX_RETURNS = 16
@@ -26,7 +26,7 @@ class CleanupCalls:
         self.watch_calls = sys.version_info < (3, 15)
         self._numeric_code = self._constant_code = None
 
-    def refresh(self, key, builtin=False, retry_loads=False):
+    def refresh(self, key, builtin=False, retry_loads=False, waking=False):
         """Recheck callers after a tool can join, leave, or briefly replace a trace hook."""
         monitor = self.monitor
         plan = monitor.line_plans.get(key)
@@ -48,7 +48,8 @@ class CleanupCalls:
             if not plan.shared:
                 other, lines, later = monitor._peer_masks(key, None, helper)
                 attached = sys.gettrace() is not None
-                if retry_loads and plan.uncertain and not other and not attached and plan.peers == (0, False):
+                if ((waking or (retry_loads and plan.uncertain)) and not other
+                        and not attached and plan.peers == (0, False)):
                     monitor._retry(key, monitor.api.events.INSTRUCTION)
                 elif attached or (other and other != self.line) or plan.peers != (lines, False):
                     self._refresh(key, plan, other, lines, attached)
@@ -114,13 +115,11 @@ class CleanupCalls:
             return
         code = monitor.codes[key]
         mask = monitor.targets[key]
-        if self.line not in monitor.callbacks:
-            monitor.api.register_callback(monitor.tool, self.line, monitor._wake)
-            monitor.callbacks[self.line] = monitor._wake
         self.waiting[key] = parent
         if parent is not None:
             mask &= ~monitor.api.events.INSTRUCTION
-            monitor._retarget(key, code, mask)
+        if parent is not None or mask & self.line:
+            monitor._retarget(key, code, mask & ~self.line)
         monitor._retarget(key, code, mask | self.line)
 
     def restore(self, key):
@@ -129,8 +128,9 @@ class CleanupCalls:
         mask = monitor.targets.get(key, 0)
         if mask & self.line:
             code = monitor.codes[key]
-            mask &= ~self.line
-            monitor._retarget(key, code, mask)
+            if not monitor.line_plans[key].mask & self.line:
+                mask &= ~self.line
+                monitor._retarget(key, code, mask)
             if parent is not None:
                 monitor._retarget(key, code, mask | monitor.api.events.INSTRUCTION)
         return parent
@@ -232,6 +232,9 @@ class CleanupCalls:
             plan = self.monitor.line_plans[origin]
             if pending or origin in self.pending or plan.handlers or plan.loads:
                 mask |= events.CALL
+            if (plan.cleanup and not plan.shared and plan.peers == (0, False)
+                    and origin not in self.waiting and (plan.uncertain or may_call_implicitly(code))):
+                self.wake_on_line(origin)
         if current & events.PY_RETURN and self.monitor.linear.get(key):
             # Other exits may have gone quiet before this caller needed them.
             self.monitor._retry(key, events.PY_RETURN)

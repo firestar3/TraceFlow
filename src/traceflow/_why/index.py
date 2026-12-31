@@ -24,6 +24,7 @@ class AccessIndex:
     def __init__(self, codes):
         self.codes = codes
         self.receivers = {}
+        self.split = set()
         self.class_names = {}
         self.pending = defaultdict(set)
         self.loads = defaultdict(set)
@@ -55,7 +56,9 @@ class AccessIndex:
         key = id(code)
         if takes_class and code.co_argcount:
             self.receivers[key] = code.co_varnames[0]
-        globals_read, attributes_read, module_access, writes = access_flags(func, takes_class, modules, space)
+        globals_read, attributes_read, module_access, writes, split = access_flags(func, takes_class, modules, space)
+        if split:
+            self.split.add(key)
         if globals_read:
             self.pending["global", module].add(key)
         if attributes_read:

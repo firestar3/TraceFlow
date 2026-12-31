@@ -100,6 +100,7 @@ class Monitor:
                 events.CALL: self._segment_call,
                 events.C_RETURN: self._c_return,
                 events.C_RAISE: self._c_raise,
+                events.LINE: self._wake,
                 events.INSTRUCTION: self._instruction,
                 events.JUMP: self._branch,
             }
@@ -216,13 +217,41 @@ class Monitor:
         for key, actions in operations.items():
             if self.codes.get(key) is previous[key] and self.index.receivers.get(key) is receivers.get(key):
                 self.operations[key] = actions
-                if key in plans:
+                if key in plans and key not in self.index.split:
                     plan = plans[key]
                     plan.reset()
                     self.line_plans[key] = plan
+        if self.index.split:
+            self._reserve_lines(peers)
         for key in self.stores:
             if not self._instructions(key, peers):
                 self.pending_writers.add(key)
+
+    def _reserve_lines(self, peers):
+        for key in self.index.split:
+            self._reserve_line(key, peers)
+
+    def _reserve_line(self, key, peers):
+        """Joining a lone LINE tool can restart its disabled callbacks on CPython 3.12–3.14."""
+        line = self.api.events.LINE
+        mask = self.targets.get(key, 0)
+        if mask & line:
+            return
+        plan = self.line_plans.get(key)
+        if plan is not None and not plan.needs_line_guard():
+            return
+        code = self.codes[key]
+        listeners = sum(
+            1 for tool in peers
+            if (self.api.get_events(tool) | self.api.get_local_events(tool, code)) & line
+        )
+        if listeners == 1:
+            if plan is not None:
+                plan.mask &= ~line
+            return
+        if plan is not None:
+            plan.mask |= line
+        self._target(code, mask | line)
 
     def _other_tools(self):
         api = self.api
@@ -302,13 +331,15 @@ class Monitor:
                     return mask
             if not entering and self._can_defer(key):
                 self.linear.pop(key, None)
-                return events.PY_START
+                return events.PY_START | (self.targets.get(key, 0) & events.LINE)
             self.operations[key], plan = self._operations(code, key, (events, self.branch_events))
             if (plan.exits and key not in self.stores
                     and self._direct_returns(plan.exits, lines, other)):
                 self.linear[key] = _Linear(self.linear_events, plan.exits)
                 return self.linear_events
             plan.plain_writer = key in self.stores and not plan.loads and not plan.handlers
+            if plan.split and self.targets.get(key, 0) & events.LINE and plan.needs_line_guard():
+                plan.mask |= events.LINE
             plan.guard_returns(events, entering)
             self.line_plans[key] = plan
             self.linear.pop(key, None)
@@ -341,6 +372,9 @@ class Monitor:
         current = self.targets.get(key, 0)
         if current == mask and key in self.single_reads and key not in self.rearm:
             return True
+        if (mask & current & events.LINE and mask & events.INSTRUCTION
+                and not current & events.INSTRUCTION):
+            self._retry(key, events.LINE)
         if current & events.INSTRUCTION:
             extra = self.pending_calls[key].events if key in self.pending_calls else 0
             reset = events.INSTRUCTION
@@ -381,6 +415,8 @@ class Monitor:
             self.cleanup.release()
         if self.state.revision != self.revision:
             self._index()
+        elif self.index.split:
+            self._reserve_lines(self._other_tools())
         self.thread = threading.get_ident()
         if self.covered_calls:
             self._reset_coverage()
@@ -602,6 +638,8 @@ class Monitor:
                     if event:
                         if event[1] in self.unread:
                             self._access(sys._getframe(1), *event)
+                            if len(exits) == 1:
+                                self.single_reads.add(key)
                             return
                         if not self.unread or self.unread.keys().isdisjoint(code.co_names):
                             if len(exits) == 1 and key not in self.rearm and key not in self.single_reads:
@@ -768,12 +806,18 @@ class Monitor:
         try:
             key = id(code)
             if key not in self.cleanup.waiting:
+                plan = self.line_plans.get(key)
+                if plan is None or not plan.loads or not self.targets[key] & self.api.events.INSTRUCTION:
+                    return self.api.DISABLE
+                offset = sys._getframe(1).f_lasti
+                if offset not in plan.loads:
+                    return self.api.DISABLE
                 return
             parent = self.cleanup.restore(key)
             if parent is not None:
                 self.cleanup.release(parent)
             else:
-                self.cleanup.refresh(key, retry_loads=True)
+                self.cleanup.refresh(key, waking=True)
         except Exception:  # noqa: BLE001
             self.state.limits.add("monitoring event skipped")
 
@@ -819,6 +863,9 @@ class Monitor:
             plan = self.line_plans.get(key)
             if not plan and type(func) is not FunctionType and type(func) is not MethodType:
                 return
+            if (plan and plan.split and plan.shared and not plan.mask & self.api.events.LINE
+                    and key in self.index.split):
+                self._reserve_line(key, self._other_tools())
             guard = plan and plan.abrupt and not plan.shared
             call = self.pending_calls.get(key)
             if call and not guard:
@@ -1188,7 +1235,7 @@ class Monitor:
                 if plan.abrupt and not plan.shared:
                     self.cleanup.refresh(key, retry_loads=True)
                 elif ((sys.version_info < (3, 15) and (plan.guarded or plan.handlers))
-                      or (plan.loads and (plan.guarded or plan.late_exceptions))):
+                      or (plan.loads and (plan.guarded or plan.late_exceptions or plan.uncertain))):
                     self._restore_loads(key, entering=not plan.uncertain)
                 if plan.silent and plan.limit in plan.silent:
                     self._retry(key, plan.trailing)

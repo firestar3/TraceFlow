@@ -12,7 +12,7 @@ from traceflow._why.model import Test as RecordedTest
 from traceflow._why.monitor import Monitor
 from traceflow._why.state import State
 
-BASE = RATE = SAVED = cfg = None
+BASE = RATE = SAVED = cfg = ready = None
 
 
 @unittest.skipUnless(hasattr(sys, "monitoring"), "requires local monitoring")
@@ -47,7 +47,7 @@ class CoverageStartTests(unittest.TestCase):
         self.monitor.begin()
 
     @contextmanager
-    def listener(self, *functions, on_line=None, returns=False):
+    def listener(self, *functions, on_line=None, returns=False, on_start=False):
         api = sys.monitoring
         slot = next((i for i in (2, 1, 5) if api.get_tool(i) is None), None)
         if slot is None:
@@ -60,18 +60,26 @@ class CoverageStartTests(unittest.TestCase):
                 on_line(line)
             return api.DISABLE
 
+        def start(code, offset):
+            api.set_local_events(slot, code, mask | api.events.PY_START)
+            return api.DISABLE
+
         api.use_tool_id(slot, "one-shot coverage")
         event = api.events.LINE
         try:
             api.register_callback(slot, event, cover)
             mask = event | api.events.PY_RETURN if returns else event
+            if on_start:
+                api.register_callback(slot, api.events.PY_START, start)
             for function in functions:
-                api.set_local_events(slot, function.__code__, mask)
+                api.set_local_events(slot, function.__code__, api.events.PY_START if on_start else mask)
             yield seen
         finally:
             for function in functions:
                 api.set_local_events(slot, function.__code__, 0)
             api.register_callback(slot, event, None)
+            if on_start:
+                api.register_callback(slot, api.events.PY_START, None)
             api.free_tool_id(slot)
 
     @contextmanager
@@ -1586,3 +1594,323 @@ class CoverageStartTests(unittest.TestCase):
             return product.fee and cfg.RATE + 2
 
         self.check_after_interruption(quote)
+
+    def multiline_quote(self):
+        def quote(start):
+            start()
+            return (
+                cfg
+                .RATE
+            )
+
+        return self.bind(quote)
+
+    def test_multiline_attribute_after_coverage_starts_in_a_helper(self):
+        quote = self.multiline_quote()
+        self.start(self.east)
+        with ExitStack() as listeners:
+            def start():
+                listeners.enter_context(self.listener(quote))
+
+            self.assertEqual(quote(start), 1)
+        read = self.monitor.reads["global", "rates.east.RATE"]
+        self.assertEqual(read["site"]["line"], quote.__code__.co_firstlineno + 4)
+        self.assertFalse(self.monitor.capture_limits())
+
+    def test_warmed_lines_stay_disabled_when_why_starts(self):
+        quote = self.multiline_quote()
+        with self.listener(quote) as calls:
+            self.assertEqual(quote(lambda: None), 0)
+            visited = calls.copy()
+            self.assertTrue(visited)
+            self.start(self.east)
+            self.assertEqual(quote(lambda: None), 1)
+            self.assertEqual(calls, visited)
+        self.assertIn(("global", "rates.east.RATE"), self.monitor.reads)
+
+    def test_partially_covered_setting_is_retried_without_restarting_the_collector(self):
+        def unavailable():
+            raise LookupError
+
+        quote = self.multiline_quote()
+        with self.listener(quote) as calls:
+            with self.assertRaises(LookupError):
+                quote(unavailable)
+            self.start(self.east)
+            self.assertEqual(quote(lambda: None), 1)
+            if not self.monitor.reads:
+                self.assertIn("attribute receiver not confirmed", self.monitor.capture_limits())
+            self.assertEqual(quote(lambda: None), 1)
+            self.assertEqual(len(calls), len(set(calls)))
+        read = self.monitor.reads["global", "rates.east.RATE"]
+        self.assertEqual(read["site"]["line"], quote.__code__.co_firstlineno + 4)
+
+    def test_listener_replacing_a_multiline_receiver_is_not_a_read_of_the_original(self):
+        class Offer:
+            @property
+            def RATE(self):
+                shop.cfg = east
+                return 4
+
+        def replace(line):
+            if line == owner_line:
+                shop.cfg = Offer()
+
+        quote = self.multiline_quote()
+        shop, east = self.shop, self.east
+        owner_line = quote.__code__.co_firstlineno + 3
+        self.start(east)
+        with self.listener(quote, on_line=replace):
+            self.assertEqual(quote(lambda: None), 4)
+        self.assertIs(shop.cfg, east)
+        self.assertFalse(self.monitor.reads)
+
+    def test_interrupted_class_write_in_finally_preserves_visited_lines(self):
+        def update(denominator):
+            try:
+                return 1 // 0
+            finally:
+                (
+                    cfg
+                    .amount
+                ) = 0 // denominator + RATE
+
+        update = self.bind(update)
+        policy = self.shop.cfg = type("Policy", (), {"__module__": self.shop.__name__, "amount": 0})
+        self.start(self.shop)
+        self.monitor.active = False
+        with self.listener(update) as calls:
+            with self.assertRaises(ZeroDivisionError):
+                update(0)
+            visited = set(calls)
+            self.monitor.begin()
+            calls.clear()
+            with self.assertRaises(ZeroDivisionError):
+                update(1)
+            self.assertTrue(visited.isdisjoint(calls))
+        self.assertEqual(policy.amount, 1)
+        write = self.monitor.writes["class", "rates.shop.cfg.amount"]
+        self.assertEqual(write["site"]["line"], update.__code__.co_firstlineno + 6)
+        self.assertEqual(set(self.monitor.reads), {("global", "rates.shop.RATE")})
+
+    def test_trace_hook_started_after_warmup_preserves_the_first_taken_attribute(self):
+        if sys.gettrace() is not None:
+            self.skipTest("requires an unused trace hook")
+
+        def quote(start, enabled):
+            start()
+            ready()
+            return (
+                enabled
+                and cfg.RATE
+            )
+
+        def fallback():
+            return cfg.RATE
+
+        def prepare():
+            return None
+
+        def trace(frame, event, arg):
+            return trace
+
+        def start():
+            sys.settrace(trace)
+
+        quote, fallback = self.bind(quote), self.bind(fallback)
+        self.shop.ready = self.bind(prepare)
+        self.start(self.east)
+        for _ in range(10):
+            self.assertFalse(quote(prepare, False))
+        self.assertFalse(self.monitor.reads)
+        try:
+            self.assertEqual(quote(start, True), 1)
+            self.assertIs(sys.gettrace(), trace)
+        finally:
+            sys.settrace(None)
+        self.assertEqual(fallback(), 1)
+        read = self.monitor.reads["global", "rates.east.RATE"]
+        self.assertEqual(read["site"]["line"], quote.__code__.co_firstlineno + 5)
+
+    def test_reusing_a_reader_preserves_a_collectors_disabled_lines(self):
+        quote = self.multiline_quote()
+        self.start(self.east)
+        for _ in range(5):
+            self.assertEqual(quote(lambda: None), 1)
+        self.monitor.active = False
+        with self.listener(quote) as calls:
+            self.assertEqual(quote(lambda: None), 1)
+            visited = calls.copy()
+            self.assertTrue(visited)
+            for discover in (False, True):
+                if discover:
+                    sys.modules["rates.extra"] = ModuleType("rates.extra")
+                    self.monitor.state.discover()
+                self.monitor.begin()
+                for _ in range(5):
+                    self.assertEqual(quote(lambda: None), 1)
+                self.assertIn(("global", "rates.east.RATE"), self.monitor.reads)
+                self.assertEqual(calls, visited)
+                self.monitor.active = False
+
+    def test_multiline_write_when_a_new_collector_replaces_the_previous_one(self):
+        def update(start):
+            start()
+            (
+                cfg
+                .amount
+            ) = 9
+
+        update = self.bind(update)
+        policy = self.shop.cfg = type("Policy", (), {"__module__": self.shop.__name__, "amount": 0})
+        with self.listener(update):
+            self.start(self.shop)
+            update(lambda: None)
+        self.monitor.active = False
+        self.monitor.begin()
+        with ExitStack() as listeners:
+            def start():
+                listeners.enter_context(self.listener(update))
+
+            update(start)
+        self.assertEqual(policy.amount, 9)
+        write = self.monitor.writes["class", "rates.shop.cfg.amount"]
+        self.assertEqual(write["site"]["line"], update.__code__.co_firstlineno + 4)
+
+    def quote_with_cleanup(self):
+        def quote(worker, item):
+            global SAVED
+            try:
+                value = worker(item)
+                return (
+                    cfg
+                    .RATE
+                ) + value
+            finally:
+                SAVED = RATE
+
+        return self.bind(quote)
+
+    def test_repeated_cleanup_after_a_builtin_error_still_records_the_write(self):
+        def measure(item):
+            return len(item)
+
+        quote, measure = self.quote_with_cleanup(), self.bind(measure)
+        self.start(self.shop, self.east)
+        with self.assertRaises(TypeError):
+            quote(measure, None)
+        self.monitor.active = False
+        self.monitor.begin()
+        listener = self.builtin_listener(measure, sys.monitoring.events.C_RAISE, lambda: None)
+        with listener, self.assertRaises(TypeError):
+            quote(measure, None)
+        self.check_assignment(quote, 9, "SAVED")
+        self.assertFalse(self.monitor.cleanup.waiting)
+        self.assertFalse(self.monitor.pending_calls)
+
+    def test_repeated_cleanup_when_a_property_enables_profiling(self):
+        def profile(frame, event, arg):
+            return None
+
+        class Item:
+            enabled = False
+
+            @property
+            def amount(self):
+                if self.enabled:
+                    sys.setprofile(profile)
+                raise LookupError
+
+        def quote(item):
+            global SAVED
+            try:
+                value = item.amount
+                return (
+                    cfg
+                    .RATE
+                ) + value
+            finally:
+                SAVED = RATE
+
+        quote, item = self.bind(quote), Item()
+        self.start(self.shop, self.east)
+        with self.assertRaises(LookupError):
+            quote(item)
+        self.monitor.active = False
+        self.monitor.begin()
+        item.enabled = True
+        previous = sys.getprofile()
+        try:
+            with self.assertRaises(LookupError):
+                quote(item)
+            self.assertIs(sys.getprofile(), profile)
+        finally:
+            sys.setprofile(previous)
+        self.check_assignment(quote, 9, "SAVED")
+        self.assertFalse(self.monitor.cleanup.waiting)
+
+    def test_property_starting_coverage_in_a_helper_preserves_the_callers_cleanup(self):
+        def measure(item):
+            return item.amount
+
+        class Item:
+            @property
+            def amount(self):
+                listeners.enter_context(collect(quote))
+                raise LookupError
+
+        collect = self.listener
+        quote = self.quote_with_cleanup()
+        measure = self.bind(measure)
+        self.start(self.shop, self.east)
+        with ExitStack() as listeners, self.assertRaises(LookupError):
+            quote(measure, Item())
+        self.check_assignment(quote, 9, "SAVED")
+        self.assertNotIn(("global", "rates.east.RATE"), self.monitor.reads)
+
+    def test_nested_subscription_can_start_and_stop_coverage_before_cleanup(self):
+        def quote(measure, item):
+            global SAVED
+            try:
+                return measure(item)
+            finally:
+                SAVED = RATE
+
+        def measure(item):
+            return item[0]
+
+        class Item:
+            def __getitem__(self, key):
+                with collect(quote) as start:
+                    start()
+                raise LookupError
+
+        collect = self.late_coverage
+        quote, measure = self.bind(quote), self.bind(measure)
+        self.start(self.shop)
+        with self.assertRaises(LookupError):
+            quote(measure, Item())
+        self.check_assignment(quote, 5, "SAVED")
+
+    def test_read_observed_at_return_still_checks_for_a_new_listener(self):
+        def quote(enabled):
+            if enabled:
+                return RATE
+            return 0
+
+        quote = self.bind(quote)
+        with self.listener(quote, on_start=True) as early:
+            self.start(self.shop)
+            self.assertEqual(quote(False), 0)
+            self.assertEqual(quote(True), 1)
+            self.assertIn(("global", "rates.shop.RATE"), self.monitor.reads)
+            visited = set(early)
+            self.assertTrue(visited)
+            self.monitor.active = False
+            with self.listener(quote) as late:
+                self.monitor.begin()
+                self.assertEqual(quote(True), 1)
+                self.assertTrue(late)
+                self.assertEqual(set(early), visited)
+                self.assertFalse(self.monitor.capture_limits())
+                self.assertIn(("global", "rates.shop.RATE"), self.monitor.reads)

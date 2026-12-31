@@ -12,6 +12,24 @@ _GLOBAL_SET = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["STORE_ATTR"]])
 _GLOBAL_DEL = bytes([dis.opmap["LOAD_GLOBAL"], dis.opmap["DELETE_ATTR"]])
 _GLOBAL_ACCESS = {"LOAD_GLOBAL": True, "STORE_GLOBAL": False, "DELETE_GLOBAL": None}
 _ATTR_ACCESS = {"LOAD_ATTR": True, "STORE_ATTR": False, "DELETE_ATTR": None}
+_ATTR_OPCODES = bytes(dis.opmap[name] for name in _ATTR_ACCESS)
+_NEEDS_LINE_GUARD = (3, 12) <= sys.version_info[:2] < (3, 15)
+
+
+def _split_attribute(code):
+    """Find an attribute starting a source line before a collector can disable that line."""
+    data = code.co_code
+    previous = None
+    for start, end, line in code.co_lines():
+        if start == end:
+            continue
+        if line != previous:
+            while start < end and data[start] == dis.EXTENDED_ARG:
+                start += 2
+            if start < len(data) and data[start] in _ATTR_OPCODES:
+                return True
+        previous = line
+    return False
 
 
 def _known_module(owner, modules):
@@ -46,7 +64,8 @@ def access_flags(func, class_method, modules, space):
                     break
                 if assigns and type(owner) is type:
                     writes = True
-    return globals_read, attributes_read, module_access, writes
+    split = _NEEDS_LINE_GUARD and (attributes_read or writes) and _split_attribute(code)
+    return globals_read, attributes_read, module_access, writes, split
 
 
 def _receiver(previous, argument):
@@ -123,6 +142,14 @@ _IMPLICIT_CALLS = frozenset((
     "LOAD_ATTR", "STORE_ATTR", "BINARY_SUBSCR", "BINARY_SLICE", "STORE_SUBSCR", "DELETE_SUBSCR",
     "UNARY_NEGATIVE", "UNARY_POSITIVE", "UNARY_INVERT", "COMPARE_OP", "CONTAINS_OP", "TO_BOOL",
 ))
+_IMPLICIT_OPS = {dis.opmap[name] for name in _IMPLICIT_CALLS if name in dis.opmap}
+_SUBSCRIPT = None
+if sys.version_info[:2] == (3, 14):
+    _SUBSCRIPT = next(
+        (bytes((op.opcode, op.arg)) for op in dis.get_instructions(lambda obj: obj[0])
+         if op.opname == "BINARY_OP"), None
+    )
+_IMPLICIT_TEST = bytes(n in _IMPLICIT_OPS for n in range(256))
 _PLAIN_STEPS = frozenset((
     "LOAD_CONST", "LOAD_SMALL_INT", "LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_DEREF", "LOAD_GLOBAL",
     "LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW", "COPY", "SWAP", "NOP", "PUSH_NULL",
@@ -135,6 +162,12 @@ _Window = namedtuple("_Window", "cursor limit only_read")
 def _sites(offsets):
     # Most helpers have one or two sites. Keep membership cheap on large functions too.
     return tuple(offsets) if len(offsets) <= 8 else frozenset(offsets)
+
+
+def may_call_implicitly(code):
+    """A property or operator can run Python code and raise without a CALL event."""
+    return ((_SUBSCRIPT is not None and _SUBSCRIPT in code.co_code)
+            or 1 in code.co_code[::2].translate(_IMPLICIT_TEST))
 
 
 def _implicit_sites(code, instructions, limit):
@@ -351,6 +384,9 @@ class LinePlan:
             self.abrupt |= bool(self.risks)
         if self.abrupt and self.entry:
             self.mask |= events.PY_START
+
+    def needs_line_guard(self):
+        return bool(self.uncertain) and any(at in self.uncertain for at in self.split)
 
     def guard_returns(self, events, entering):
         if self.return_sites:

@@ -297,6 +297,11 @@ Module filters do not turn off process state tracking.
   before it returns, even when the caller gets the expected value. If
   Why cannot tell which object supplied the value, it omits that site,
   reports `attribute receiver not confirmed` and watches the next call.
+  This can also happen on CPython 3.12–3.14 when a collector has already
+  covered part of a function before Why starts. If the object and its
+  attribute are on separate lines, the first lookup can be hidden. Why
+  leaves previously covered lines disabled so the collector does not
+  run its callbacks twice.
 - **Unusual module globals** can make a write location ambiguous. If a
   non-string key in `globals()` collides with a setting name, Python can
   run custom equality code during assignment or deletion. If that code
